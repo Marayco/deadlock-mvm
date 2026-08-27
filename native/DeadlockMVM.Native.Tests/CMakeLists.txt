@@ -1,6 +1,9 @@
 add_executable(DeadlockMVM.Native.Tests
     tests.cpp
+    ../DeadlockMVM.Native/npc_healthbar_hook.cpp
     ../DeadlockMVM.Native/pattern_scan.cpp
+    ../DeadlockMVM.Native/tower_fade_override.cpp
+    ../DeadlockMVM.Native/tower_outline_hook.cpp
 )
 
 target_include_directories(DeadlockMVM.Native.Tests PRIVATE ../DeadlockMVM.Native)

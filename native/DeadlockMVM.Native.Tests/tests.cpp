@@ -1,14 +1,22 @@
 #include "campath_math.hpp"
 #include "free_camera_input.hpp"
 #include "hook_lifecycle.hpp"
+#include "tower_fade_value_owner.hpp"
 #include "manual_camera_input_policy.hpp"
 #include "manual_camera_math.hpp"
 #include "manual_mouse_fallback.hpp"
+#include "npc_healthbar_policy.hpp"
+#include "npc_healthbar_hook.hpp"
+#include "tower_fade_override.hpp"
+#include "tower_outline_hook.hpp"
+#include "tower_outline_policy.hpp"
 #include "optimistic_edit.hpp"
 #include "pattern_scan.hpp"
+#include "pipe_accept_policy.hpp"
 #include "protocol.hpp"
 #include "recording_visual_policy.hpp"
 #include "replay_session_transition.hpp"
+#include "replay_launch_policy.hpp"
 #include "replay_timeline_policy.hpp"
 #include "render_camera_policy.hpp"
 #include "smvm_action_queue.hpp"
@@ -16,6 +24,7 @@
 #include "smvm_input_route.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -25,6 +34,46 @@
 namespace {
 
 int failures = 0;
+
+struct FakeVtableMemory final {
+    std::uint32_t protect_calls{};
+    std::uint32_t fail_mask{};
+    DWORD protection{PAGE_READONLY};
+};
+
+FakeVtableMemory fake_vtable_memory{};
+
+bool FakeVtableProtect(
+    void*,
+    std::size_t,
+    const DWORD protection,
+    DWORD& prior) noexcept {
+    prior = fake_vtable_memory.protection;
+    ++fake_vtable_memory.protect_calls;
+    if ((fake_vtable_memory.fail_mask &
+         (1u << fake_vtable_memory.protect_calls)) != 0)
+        return false;
+    fake_vtable_memory.protection = protection;
+    return true;
+}
+
+void* FakeVtableExchange(
+    void* volatile* const address,
+    void* const replacement,
+    void* const expected) noexcept {
+    const auto observed = *address;
+    if (observed == expected)
+        *address = replacement;
+    return observed;
+}
+
+void FakeVtableFlush() noexcept {}
+
+constexpr deadlock_mvm::VtableHookMemoryOps fake_vtable_ops{
+    &FakeVtableProtect,
+    &FakeVtableExchange,
+    &FakeVtableFlush,
+};
 
 void Check(const bool condition, const std::string_view message) {
     if (condition)
@@ -69,9 +118,16 @@ void ProtocolTests() {
     using deadlock_mvm::ReplayTimelineEditorOwnsKeyboard;
     using deadlock_mvm::ReplayTimelineTextInputConsumesKey;
     using deadlock_mvm::ShouldDrawCampathPlacementGuides;
+    Check(deadlock_mvm::kProtocolVersion == 16,
+          "native wire protocol version matches the V1 presentation contract");
     using deadlock_mvm::ShouldHideEditorUiDuringCinematic;
     using deadlock_mvm::ShouldOfferPlayCinematic;
     using deadlock_mvm::ShouldQueuePendingReplaySeek;
+    using deadlock_mvm::ShouldSubmitReplayScrub;
+    using deadlock_mvm::ClearPendingReplaySeekWhenDisabled;
+    using deadlock_mvm::ClearReplayScrubWhenSeekActive;
+    using deadlock_mvm::ClearReplayInputLeasesWhenSeekActive;
+    using deadlock_mvm::ShouldLockCampathMiniMenuInput;
     using deadlock_mvm::ShouldLockReplayTimelineInput;
     using deadlock_mvm::ShouldStartCinematicForSpaceEvent;
     using deadlock_mvm::ShouldShowCampathPlacementList;
@@ -85,8 +141,9 @@ void ProtocolTests() {
           "Campath completion follows the same fractional clock as camera evaluation");
 
     Check(deadlock_mvm::kReplayPresentationCommands ==
-              std::array<std::string_view, 18>{
+              std::array<std::string_view, 20>{
                   "sv_cheats 1",
+                  "engine_frametime_warnings_enable 0",
                   "citadel_player_glow_disabled true",
                   "citadel_trooper_glow_disabled true",
                   "citadel_trooper_friendly_glow_disabled true",
@@ -102,29 +159,73 @@ void ProtocolTests() {
                   "citadel_unit_status_hide_names true",
                   "citadel_unit_status_old_hide_names true",
                   "citadel_camera_fade_viewed_near_opacity 1",
-                  "citadel_camera_fade_other_near_opacity 1",
+                  "r_citadel_clip_sphere_min_opacity 1",
+                  "r_citadel_clip_sphere_distance_max 75",
                   "r_drawpanorama false"} &&
               deadlock_mvm::kDeadlockPresentationRestoreCommands ==
-              std::array<std::string_view, 18>{
+              std::array<std::string_view, 20>{
                   "citadel_player_glow_disabled false",
                   "citadel_trooper_glow_disabled false",
-                  "citadel_trooper_friendly_glow_disabled false",
-                  "citadel_trooper_outline_enabled true",
+                  "citadel_trooper_friendly_glow_disabled true",
+                  "citadel_trooper_outline_enabled false",
                   "citadel_boss_glow_disabled false",
                   "citadel_unit_status_allies_see_thru_walls true",
                   "citadel_unit_status_enabled true",
                   "citadel_healthbars_enabled true",
-                  "citadel_unit_status_max_total_bars 2",
+                  "citadel_unit_status_max_total_bars 6",
                   "r_citadel_glow_health_bars true",
                   "citadel_hud_objective_health_enabled 2",
                   "r_citadel_see_thru_walls_opacity 0.3",
                   "citadel_unit_status_hide_names false",
                   "citadel_unit_status_old_hide_names false",
                   "citadel_camera_fade_viewed_near_opacity 0.4",
-                  "citadel_camera_fade_other_near_opacity 0.4",
+                  "r_citadel_clip_sphere_min_opacity 0.4",
+                  "r_citadel_clip_sphere_distance_max 75",
+                  "engine_frametime_warnings_enable 1",
                   "r_drawpanorama true",
                   "sv_cheats 0"},
           "recording presentation has exact typed apply and emergency restore profiles");
+    Check(!deadlock_mvm::ShouldSuppressTrooperHealthParticle(
+              DeadlockUiMode::deadlock_ui, false) &&
+              deadlock_mvm::ShouldSuppressTrooperHealthParticle(
+                  DeadlockUiMode::smvm_replay_ui, false) &&
+              deadlock_mvm::ShouldSuppressTrooperHealthParticle(
+                  DeadlockUiMode::clean_footage, false) &&
+              !deadlock_mvm::ShouldSuppressTrooperHealthParticle(
+                  DeadlockUiMode::smvm_replay_ui, true),
+          "trooper particle suppression is replay-presentation-only and fails open on shutdown");
+    Check(!deadlock_mvm::ShouldSuppressTowerOutline(
+              DeadlockUiMode::deadlock_ui, false) &&
+              deadlock_mvm::ShouldSuppressTowerOutline(
+                  DeadlockUiMode::smvm_replay_ui, false) &&
+              deadlock_mvm::ShouldSuppressTowerOutline(
+                  DeadlockUiMode::clean_footage, false) &&
+              !deadlock_mvm::ShouldSuppressTowerOutline(
+                  DeadlockUiMode::smvm_replay_ui, true),
+          "tower outline suppression is replay-presentation-only and fails open on shutdown");
+    const auto bootstrap_disconnect =
+        deadlock_mvm::ResolveRecordingVisualHostDisconnectState({
+            true,
+            false,
+            DeadlockUiMode::smvm_replay_ui,
+        });
+    Check(!bootstrap_disconnect.bootstrap_suppression_armed &&
+              !bootstrap_disconnect.managed_snapshot_observed &&
+              bootstrap_disconnect.local_mode == DeadlockUiMode::deadlock_ui,
+          "host loss before the first managed snapshot retires bootstrap suppression and restores Deadlock presentation");
+    Check(!deadlock_mvm::ShouldNotifyRecordingVisualHostDisconnectOnSnapshotAbsence(false) &&
+              deadlock_mvm::ShouldNotifyRecordingVisualHostDisconnectOnSnapshotAbsence(true),
+          "render-time snapshot absence becomes host loss only after a managed snapshot lease was observed");
+    const auto observed_disconnect =
+        deadlock_mvm::ResolveRecordingVisualHostDisconnectState({
+            true,
+            true,
+            DeadlockUiMode::smvm_replay_ui,
+        });
+    Check(!observed_disconnect.bootstrap_suppression_armed &&
+              observed_disconnect.managed_snapshot_observed &&
+              observed_disconnect.local_mode == DeadlockUiMode::smvm_replay_ui,
+          "host loss always retires bootstrap suppression while observed owners use normal recovery");
     Check(deadlock_mvm::ShouldAttemptRecordingVisualRestore(true, false, 500, 0) &&
               !deadlock_mvm::ShouldAttemptRecordingVisualRestore(true, true, 2000, 500) &&
               !deadlock_mvm::ShouldAttemptRecordingVisualRestore(true, false, 1499, 500) &&
@@ -347,6 +448,38 @@ void ProtocolTests() {
               !ShouldQueuePendingReplaySeek(true, true, 0, 99, 100) &&
               ShouldQueuePendingReplaySeek(true, true, 0, 100, 100),
           "the first typed seek waits for fresh replay readiness and retries without another click");
+    Check(ShouldSubmitReplayScrub(true, true, false) &&
+              !ShouldSubmitReplayScrub(true, true, true) &&
+              !ShouldSubmitReplayScrub(false, true, false) &&
+              !ShouldSubmitReplayScrub(true, false, false),
+          "scrub deactivation never queues a stale target during an active seek");
+    bool pending_seek = true;
+    std::uint64_t pending_seek_retry = 123;
+    std::uint64_t pending_seek_session = 18;
+    ClearPendingReplaySeekWhenDisabled(
+        false, pending_seek, pending_seek_retry, pending_seek_session);
+    Check(!pending_seek && pending_seek_retry == 0 && pending_seek_session == 0,
+          "an active protected seek clears an older typed-seek retry lease");
+    bool replay_scrubbing = true;
+    std::uint64_t scrub_session = 18;
+    ClearReplayScrubWhenSeekActive(true, replay_scrubbing, scrub_session);
+    Check(!replay_scrubbing && scrub_session == 0,
+          "an active protected seek retires slider ownership so telemetry resumes");
+    pending_seek = true;
+    pending_seek_retry = 456;
+    pending_seek_session = 19;
+    replay_scrubbing = true;
+    scrub_session = 19;
+    ClearReplayInputLeasesWhenSeekActive(
+        true,
+        pending_seek,
+        pending_seek_retry,
+        pending_seek_session,
+        replay_scrubbing,
+        scrub_session);
+    Check(!pending_seek && pending_seek_retry == 0 && pending_seek_session == 0 &&
+              !replay_scrubbing && scrub_session == 0,
+          "a protected seek clears typed and slider leases even while the timeline is hidden");
     Check(IsReplayUiActionSessionCurrent(true, 18, 18) &&
               !IsReplayUiActionSessionCurrent(true, 18, 17) &&
               !IsReplayUiActionSessionCurrent(false, 18, 18) &&
@@ -386,9 +519,15 @@ void ProtocolTests() {
               !ShouldShowEditorUi(false, false, true),
           "opening the interaction menu visibly overrides cinematic UI hiding");
     Check(ShouldLockReplayTimelineInput(false, false) &&
-              ShouldLockReplayTimelineInput(true, true) &&
+              ShouldLockReplayTimelineInput(false, true) &&
+              !ShouldLockReplayTimelineInput(true, true) &&
               !ShouldLockReplayTimelineInput(true, false),
-          "timeline input locks while ticks update without closing the visible overlay");
+          "timeline pointer input follows the menu while seek-sensitive controls lock individually");
+    Check(ShouldLockCampathMiniMenuInput(false, false) &&
+              ShouldLockCampathMiniMenuInput(false, true) &&
+              ShouldLockCampathMiniMenuInput(true, true) &&
+              !ShouldLockCampathMiniMenuInput(true, false),
+          "campath mini-menu remains locked while a seek is in progress");
     constexpr auto bottom_timeline = ComputeReplayTimelineGeometry(1920.0F, 1080.0F, 1.0F, false);
     Check(bottom_timeline.x == 530.0F && bottom_timeline.y == 968.0F &&
               bottom_timeline.width == 860.0F && bottom_timeline.height == 96.0F,
@@ -418,6 +557,174 @@ void ProtocolTests() {
           "hook detach accepts an already-restored original");
     Check(!deadlock_mvm::IsSafeHookSlotObservation(&foreign_target, &hook_target, &original_target),
           "hook detach rejects an unknown chained target");
+    wchar_t executable_argument[] = L"project8.exe";
+    wchar_t insecure_argument[] = L"-insecure";
+    wchar_t replay_argument[] = L"+playdemo";
+    wchar_t replay_path_argument[] = L"replays/example";
+    wchar_t replay_lookalike_argument[] = L"+playdemoevil";
+    wchar_t pause_argument[] = L"+demo_pause";
+    wchar_t secure_argument[] = L"-secure";
+    wchar_t* valid_replay_arguments[]{
+        executable_argument, insecure_argument, replay_argument, replay_path_argument};
+    wchar_t* missing_insecure_arguments[]{
+        executable_argument, replay_argument, replay_path_argument};
+    wchar_t* replay_lookalike_arguments[]{
+        executable_argument, insecure_argument, replay_lookalike_argument, replay_path_argument};
+    wchar_t* missing_replay_value_arguments[]{
+        executable_argument, insecure_argument, replay_argument, pause_argument};
+    wchar_t* conflicting_secure_arguments[]{
+        executable_argument, insecure_argument, secure_argument,
+        replay_argument, replay_path_argument};
+    Check(deadlock_mvm::HasRequiredReplayLaunchArguments(4, valid_replay_arguments) &&
+              !deadlock_mvm::HasRequiredReplayLaunchArguments(3, missing_insecure_arguments) &&
+              !deadlock_mvm::HasRequiredReplayLaunchArguments(4, replay_lookalike_arguments) &&
+              !deadlock_mvm::HasRequiredReplayLaunchArguments(4, missing_replay_value_arguments) &&
+              !deadlock_mvm::HasRequiredReplayLaunchArguments(5, conflicting_secure_arguments),
+          "native launch gate requires exact insecure/replay tokens without secure conflict");
+    auto** const protected_slot = static_cast<void**>(VirtualAlloc(
+        nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Check(protected_slot != nullptr, "vtable lifecycle test page allocates");
+    if (protected_slot != nullptr) {
+        *protected_slot = &original_target;
+        DWORD writable_protection = 0;
+        Check(VirtualProtect(
+                  protected_slot, sizeof(void*), PAGE_READONLY, &writable_protection) != FALSE,
+              "vtable lifecycle test page becomes read-only");
+        deadlock_mvm::VtableHookSlotState slot_state{
+            protected_slot, &original_target, &hook_target};
+        Check(deadlock_mvm::PublishVtableHook(slot_state) &&
+                  *protected_slot == &hook_target && slot_state.published,
+              "vtable hook publishes and retains ownership");
+        MEMORY_BASIC_INFORMATION published_memory{};
+        Check(VirtualQuery(
+                  protected_slot, &published_memory, sizeof(published_memory)) ==
+                  sizeof(published_memory) &&
+                  (published_memory.Protect & 0xFF) == PAGE_READONLY,
+              "vtable hook publication restores page protection");
+        Check(deadlock_mvm::RestoreVtableHook(slot_state) &&
+                  *protected_slot == &original_target &&
+                  !deadlock_mvm::NeedsVtableHookRecovery(slot_state),
+              "vtable hook restore proves pointer and protection cleanup");
+
+        DWORD readonly_protection = 0;
+        Check(VirtualProtect(
+                  protected_slot, sizeof(void*), PAGE_READWRITE, &readonly_protection) != FALSE,
+              "vtable lifecycle creates simulated protection debt");
+        slot_state.protection_debt = true;
+        slot_state.original_protection = PAGE_READONLY;
+        Check(deadlock_mvm::RestoreVtableHook(slot_state) &&
+                  !deadlock_mvm::NeedsVtableHookRecovery(slot_state),
+              "vtable lifecycle retires standalone page-protection debt");
+        MEMORY_BASIC_INFORMATION recovered_memory{};
+        Check(VirtualQuery(
+                  protected_slot, &recovered_memory, sizeof(recovered_memory)) ==
+                  sizeof(recovered_memory) &&
+                  (recovered_memory.Protect & 0xFF) == PAGE_READONLY,
+              "vtable lifecycle restores the retained original protection");
+        static_cast<void>(VirtualFree(protected_slot, 0, MEM_RELEASE));
+    }
+    void* failed_protection_slot = &original_target;
+    deadlock_mvm::VtableHookSlotState failed_protection_state{
+        &failed_protection_slot, &original_target, &hook_target};
+    fake_vtable_memory = {.fail_mask = 1u << 2};
+    Check(!deadlock_mvm::PublishVtableHook(
+              failed_protection_state, fake_vtable_ops) &&
+              failed_protection_slot == &hook_target &&
+              failed_protection_state.published &&
+              failed_protection_state.protection_debt,
+          "failed post-publish protection restore retains pointer and protection debt");
+    fake_vtable_memory.fail_mask = 0;
+    Check(deadlock_mvm::RestoreVtableHook(
+              failed_protection_state, fake_vtable_ops) &&
+              failed_protection_slot == &original_target &&
+              fake_vtable_memory.protection == PAGE_READONLY &&
+              !deadlock_mvm::NeedsVtableHookRecovery(failed_protection_state),
+          "failed protection publication rolls back to the first prior protection");
+
+    void* retained_hook_slot = &original_target;
+    deadlock_mvm::VtableHookSlotState retained_hook_state{
+        &retained_hook_slot, &original_target, &hook_target};
+    fake_vtable_memory = {.fail_mask = (1u << 2) | (1u << 3)};
+    Check(!deadlock_mvm::PublishVtableHook(retained_hook_state, fake_vtable_ops) &&
+              !deadlock_mvm::RestoreVtableHook(retained_hook_state, fake_vtable_ops) &&
+              deadlock_mvm::NeedsVtableHookRecovery(retained_hook_state),
+          "failed rollback retains hook reachability and refuses cleanup");
+    fake_vtable_memory.fail_mask = 0;
+    Check(deadlock_mvm::RestoreVtableHook(retained_hook_state, fake_vtable_ops),
+          "retained hook reachability can be retired by a later cleanup pass");
+
+    void* foreign_slot = &foreign_target;
+    deadlock_mvm::VtableHookSlotState foreign_slot_state{
+        &foreign_slot, &original_target, &hook_target};
+    fake_vtable_memory = {};
+    Check(!deadlock_mvm::PublishVtableHook(foreign_slot_state, fake_vtable_ops) &&
+              foreign_slot == &foreign_target &&
+              !deadlock_mvm::NeedsVtableHookRecovery(foreign_slot_state),
+          "foreign slot value is never replaced or misreported as reachable");
+    float detached_tower_fade = 0.65F;
+    float current_tower_fade = 0.35F;
+    const deadlock_mvm::TowerFadeValueMemoryOps tower_fade_memory{
+        [](float* value) noexcept { return value != nullptr; },
+        [](float* value, std::uint32_t& bits) noexcept {
+            bits = std::bit_cast<std::uint32_t>(*value);
+            return true;
+        },
+        [](float* value, const std::uint32_t bits) noexcept {
+            *value = std::bit_cast<float>(bits);
+            return true;
+        },
+    };
+    deadlock_mvm::TowerFadeValueOwner tower_fade_owner{};
+    Check(deadlock_mvm::CaptureTowerFadeValue(
+              tower_fade_owner, &detached_tower_fade, tower_fade_memory),
+          "tower fade owner captures the exact live baseline before forcing");
+    detached_tower_fade = 1.0F;
+    Check(deadlock_mvm::RestoreTowerFadeValue(
+              tower_fade_owner, &current_tower_fade, tower_fade_memory) &&
+              detached_tower_fade == 1.0F && current_tower_fade == 0.35F &&
+              !tower_fade_owner.original_captured,
+          "tower fade owner retires detached writable storage without touching it");
+    Check(deadlock_mvm::CaptureTowerFadeValue(
+              tower_fade_owner, &current_tower_fade, tower_fade_memory),
+          "tower fade owner captures replacement storage independently");
+    current_tower_fade = 1.0F;
+    Check(deadlock_mvm::RestoreTowerFadeValue(
+              tower_fade_owner, &current_tower_fade, tower_fade_memory) &&
+              current_tower_fade == 0.35F,
+          "tower fade owner restores the exact baseline only through current storage");
+    const deadlock_mvm::TowerFadeValueMemoryOps failing_tower_fade_read{
+        [](float* value) noexcept { return value != nullptr; },
+        [](float*, std::uint32_t&) noexcept { return false; },
+        [](float*, std::uint32_t) noexcept { return true; },
+    };
+    deadlock_mvm::TowerFadeValueOwner failed_capture_owner{};
+    Check(!deadlock_mvm::CaptureTowerFadeValue(
+              failed_capture_owner, &current_tower_fade, failing_tower_fade_read) &&
+              !failed_capture_owner.original_captured &&
+              failed_capture_owner.active_value == nullptr,
+          "failed tower fade reads never publish partial baseline ownership");
+    Check(deadlock_mvm::CaptureTowerFadeValue(
+              tower_fade_owner, &current_tower_fade, tower_fade_memory),
+          "tower fade owner captures a baseline for failed-write recovery");
+    current_tower_fade = 1.0F;
+    const deadlock_mvm::TowerFadeValueMemoryOps failing_tower_fade_write{
+        [](float* value) noexcept { return value != nullptr; },
+        [](float* value, std::uint32_t& bits) noexcept {
+            bits = std::bit_cast<std::uint32_t>(*value);
+            return true;
+        },
+        [](float*, std::uint32_t) noexcept { return false; },
+    };
+    Check(!deadlock_mvm::RestoreTowerFadeValue(
+              tower_fade_owner, &current_tower_fade, failing_tower_fade_write) &&
+              tower_fade_owner.original_captured &&
+              tower_fade_owner.active_value == &current_tower_fade &&
+              current_tower_fade == 1.0F,
+          "failed tower fade writes retain exact ownership for a later restore");
+    Check(deadlock_mvm::RestoreTowerFadeValue(
+              tower_fade_owner, &current_tower_fade, tower_fade_memory) &&
+              current_tower_fade == 0.35F,
+          "tower fade restoration succeeds after a transient write failure");
 
     deadlock_mvm::SmvmActionQueue action_queue;
     deadlock_mvm::SmvmActionPayload queued_action{};
@@ -593,7 +900,7 @@ void ProtocolTests() {
 
     Check(sizeof(MessageHeader) == 28 &&
               offsetof(MessageHeader, replay_session_generation) == 20,
-          "SMVM v15 request headers append replay-session provenance");
+          "SMVM v16 request headers append replay-session provenance");
     Check(IsReplaySessionRequestCurrent(MessageType::set_camera_sample, 17, true, 17) &&
               !IsReplaySessionRequestCurrent(MessageType::set_camera_sample, 17, true, 18) &&
               !IsReplaySessionRequestCurrent(MessageType::set_camera_sample, 17, false, 0) &&
@@ -666,7 +973,7 @@ void ProtocolTests() {
               offsetof(SmvmSnapshotPayload, recording_profile_ack_generation) == 728 &&
               offsetof(SmvmSnapshotPayload, replay_session_generation) == 736 &&
               sizeof(StatusPayload) == 272,
-          "SMVM v15 snapshot v9 and status layouts are fixed");
+          "SMVM v16 snapshot v9 and status layouts are fixed");
     Check(ExpectedPayloadSize(MessageType::set_roll_override) == sizeof(RollPayload),
           "roll override payload is one narrowly typed value");
     Check(ValidatePayloadSize(MessageType::prepare_camera_observation, 0),
@@ -1136,10 +1443,103 @@ void ProtocolTests() {
           "whole-path smoothing accelerates and decelerates only at path endpoints");
 }
 
+void PipeAcceptPolicyTests() {
+    using deadlock_mvm::InitialPipeAcceptAction;
+    using deadlock_mvm::PipeAcceptProgress;
+
+    Check(deadlock_mvm::ResolveInitialPipeAcceptAction(
+              PipeAcceptProgress::pending, false, 0) == InitialPipeAcceptAction::wait,
+          "initial pipe accept waits while pending inside its deadline");
+    Check(deadlock_mvm::ResolveInitialPipeAcceptAction(
+              PipeAcceptProgress::connected, true,
+              deadlock_mvm::kInitialPipeAcceptTimeoutMilliseconds) ==
+              InitialPipeAcceptAction::accept,
+          "a proven pipe connection wins a simultaneous shutdown or deadline race");
+    Check(deadlock_mvm::ResolveInitialPipeAcceptAction(
+              PipeAcceptProgress::failed, false, 0) == InitialPipeAcceptAction::fail,
+          "a failed pipe accept is retried without pretending it connected");
+    Check(deadlock_mvm::ResolveInitialPipeAcceptAction(
+              PipeAcceptProgress::pending, true, 0) ==
+              InitialPipeAcceptAction::cancel_for_shutdown,
+          "shutdown cancels a pending initial pipe accept");
+    Check(deadlock_mvm::ResolveInitialPipeAcceptAction(
+              PipeAcceptProgress::pending, false,
+              deadlock_mvm::kInitialPipeAcceptTimeoutMilliseconds) ==
+              InitialPipeAcceptAction::cancel_for_timeout,
+          "the initial pipe accept cancels exactly at its bounded deadline");
+    Check(deadlock_mvm::InitialPipeAcceptWaitMilliseconds(0) ==
+              deadlock_mvm::kInitialPipeAcceptPollMilliseconds &&
+              deadlock_mvm::InitialPipeAcceptWaitMilliseconds(
+                  deadlock_mvm::kInitialPipeAcceptTimeoutMilliseconds - 1) == 1 &&
+              deadlock_mvm::InitialPipeAcceptWaitMilliseconds(
+                  deadlock_mvm::kInitialPipeAcceptTimeoutMilliseconds) == 0,
+          "initial pipe accept wait slices stay responsive and inside the deadline");
+}
+
+[[nodiscard]] bool SuppressPresentationForMappedImageTest() noexcept {
+    return true;
+}
+
+void InstalledClientTargetTests() {
+    std::array<wchar_t, 32768> path{};
+    const auto length = GetEnvironmentVariableW(
+        L"DEADLOCK_MVM_TEST_CLIENT_DLL",
+        path.data(),
+        static_cast<DWORD>(path.size()));
+    if (length == 0)
+        return;
+    Check(length < path.size(), "installed client validation path fits the fixed buffer");
+    if (length >= path.size())
+        return;
+    const auto client = LoadLibraryExW(
+        path.data(),
+        nullptr,
+        DONT_RESOLVE_DLL_REFERENCES);
+    Check(client != nullptr, "installed client image maps for read-only target validation");
+    if (client == nullptr)
+        return;
+    Check(deadlock_mvm::CanResolveTrooperHealthbarHook(client),
+          "installed client resolves exact lane and neutral creep health-particle hook slots");
+    Check(deadlock_mvm::CanResolveTowerOutlineHooks(client),
+          "installed client resolves exact tower outline-policy hook slots");
+    Check(deadlock_mvm::CanResolveTowerFadeOverride(client),
+          "installed client resolves exact tower near-opacity ConVar object");
+    Check(deadlock_mvm::InstallTrooperHealthbarHook(
+              client, &SuppressPresentationForMappedImageTest),
+          "mapped installed client transactionally publishes all creep healthbar hooks");
+    Check(deadlock_mvm::IsTrooperHealthbarHookInstalled(),
+          "mapped installed client reports creep healthbar hook ownership");
+    Check(deadlock_mvm::InstallTowerOutlineHooks(
+              client, &SuppressPresentationForMappedImageTest),
+          "mapped installed client transactionally publishes all tower outline hooks");
+    Check(deadlock_mvm::AreTowerOutlineHooksInstalled(),
+          "mapped installed client reports tower outline hook ownership");
+    Check(deadlock_mvm::InstallTowerFadeOverride(
+              client, &SuppressPresentationForMappedImageTest),
+          "mapped installed client publishes the tower near-opacity override owner");
+    Check(deadlock_mvm::IsTowerFadeOverrideInstalled(),
+          "mapped installed client reports tower near-opacity override ownership");
+    Check(deadlock_mvm::RemoveTowerFadeOverride(),
+          "mapped installed client removes an inactive tower near-opacity override");
+    Check(!deadlock_mvm::IsTowerFadeOverrideInstalled(),
+          "mapped installed client clears tower near-opacity override ownership");
+    Check(deadlock_mvm::RemoveTowerOutlineHooks(),
+          "mapped installed client restores and drains every tower outline hook");
+    Check(!deadlock_mvm::AreTowerOutlineHooksInstalled(),
+          "mapped installed client clears tower outline ownership after restoration");
+    Check(deadlock_mvm::RemoveTrooperHealthbarHook(),
+          "mapped installed client restores and drains every creep healthbar hook");
+    Check(!deadlock_mvm::IsTrooperHealthbarHookInstalled(),
+          "mapped installed client clears creep healthbar ownership after restoration");
+    FreeLibrary(client);
+}
+
 } // namespace
 
 int main() {
+    PipeAcceptPolicyTests();
     PatternTests();
+    InstalledClientTargetTests();
     ProtocolTests();
     if (failures == 0)
         std::cout << "DeadlockMVM.Native.Tests PASS\n";

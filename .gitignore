@@ -8,6 +8,7 @@ native/build/
 
 ## Published launcher output
 /release/
+/release-visual-fix/
 
 ## Visual Studio
 .vs/

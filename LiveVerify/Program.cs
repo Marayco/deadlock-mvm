@@ -490,7 +490,10 @@ static async Task<int> RunInProcessAsync(string dllPath)
         return 1;
     }
 
-    var load = NativeReplayModuleLoader.LoadForReplay(process.Id, dllPath);
+    var load = NativeReplayModuleLoader.LoadForReplay(
+        process.Id,
+        dllPath,
+        process.MainModule?.FileName ?? string.Empty);
     Console.WriteLine($"loader: success={load.Success} already={load.AlreadyLoaded} {load.Message}");
     if (!load.Success)
         return 1;

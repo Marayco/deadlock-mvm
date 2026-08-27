@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build strict native targets
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File native/build-native.ps1 -Configuration Release
+
+      - name: Run portable native tests through CTest
+        shell: pwsh
+        run: |
+          $ctest = @(
+            "$env:ProgramFiles\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe",
+            "$env:ProgramFiles\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe",
+            "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $ctest) { $ctest = (Get-Command ctest -ErrorAction Stop).Source }
+          & $ctest --test-dir native/build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "CTest failed with exit code $LASTEXITCODE." }
+
+      - name: Build complete solution
+        shell: pwsh
+        run: dotnet build DeadlockMVM.slnx -c Release
+
+      - name: Build developer verification tools
+        shell: pwsh
+        run: |
+          dotnet build LiveVerify/LiveVerify.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "LiveVerify build failed." }
+          dotnet build tools/MvmProbe/MvmProbe.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "MvmProbe build failed." }
+
+      - name: Publish framework-dependent V1 package
+        shell: pwsh
+        run: >-
+          dotnet publish
+          src/DeadlockMVM.Launcher/DeadlockMVM.Launcher.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -o artifacts/publish
+
+      - name: Verify package contract
+        shell: pwsh
+        run: |
+          $required = @(
+            'DeadlockMVM.Launcher.exe',
+            'DeadlockMVM.Launcher.dll',
+            'DeadlockMVM.Core.dll',
+            'DeadlockMVM.Native.dll',
+            'DeadlockMVM.Launcher.deps.json',
+            'DeadlockMVM.Launcher.runtimeconfig.json',
+            'THIRD_PARTY_NOTICES.md',
+            'THIRD_PARTY_LICENSES/DearImGui-LICENSE.txt'
+          )
+          foreach ($relativePath in $required) {
+            $path = Join-Path 'artifacts/publish' $relativePath
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Required publish artifact is missing: $relativePath"
+            }
+          }
+          $launcher = [Diagnostics.FileVersionInfo]::GetVersionInfo(
+            (Resolve-Path 'artifacts/publish/DeadlockMVM.Launcher.exe'))
+          $native = [Diagnostics.FileVersionInfo]::GetVersionInfo(
+            (Resolve-Path 'artifacts/publish/DeadlockMVM.Native.dll'))
+          if ($launcher.FileVersion -ne '1.0.0.0' -or
+              $native.FileVersion -ne '1.0.0.0') {
+            throw "Unexpected V1 file metadata: launcher=$($launcher.FileVersion), native=$($native.FileVersion)"
+          }
