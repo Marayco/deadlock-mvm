@@ -1,12 +1,21 @@
 #include "campath_math.hpp"
+#include "camera_startup_policy.hpp"
+#include "custom_fog_policy.hpp"
+#include "d3d11_context_hook_policy.hpp"
+#include "engine_movie_audio.hpp"
 #include "free_camera_input.hpp"
 #include "hook_lifecycle.hpp"
 #include "tower_fade_value_owner.hpp"
 #include "manual_camera_input_policy.hpp"
 #include "manual_camera_math.hpp"
 #include "manual_mouse_fallback.hpp"
+#include "menu_pointer_feed_policy.hpp"
+#include "movie_capture_queue_policy.hpp"
+#include "movie_frame_resize_policy.hpp"
+#include "movie_recording_progress.hpp"
 #include "npc_healthbar_policy.hpp"
 #include "npc_healthbar_hook.hpp"
+#include "playback_speed_policy.hpp"
 #include "tower_fade_override.hpp"
 #include "tower_outline_hook.hpp"
 #include "tower_outline_policy.hpp"
@@ -22,14 +31,23 @@
 #include "smvm_action_queue.hpp"
 #include "smvm_input_gate.hpp"
 #include "smvm_input_route.hpp"
+#include "smvm_theme.hpp"
+#include "world_depth_capture.hpp"
+
+#include <imgui.h>
+#include <libgmavi.h>
 
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -118,8 +136,100 @@ void ProtocolTests() {
     using deadlock_mvm::ReplayTimelineEditorOwnsKeyboard;
     using deadlock_mvm::ReplayTimelineTextInputConsumesKey;
     using deadlock_mvm::ShouldDrawCampathPlacementGuides;
-    Check(deadlock_mvm::kProtocolVersion == 16,
-          "native wire protocol version matches the V1 presentation contract");
+    Check(deadlock_mvm::kProtocolVersion == 24,
+          "native wire protocol version matches the movie-recording contract");
+    Check(
+        !deadlock_mvm::IsRepeatedMovieCameraSequence(0, 0) &&
+        !deadlock_mvm::IsRepeatedMovieCameraSequence(0, 101) &&
+        deadlock_mvm::IsRepeatedMovieCameraSequence(101, 101) &&
+        !deadlock_mvm::IsRepeatedMovieCameraSequence(101, 102),
+        "movie cadence policy recognizes duplicate Presents for suppression");
+    Check(
+        deadlock_mvm::ShouldSuppressRepeatedMoviePresent(true, true) &&
+            !deadlock_mvm::ShouldSuppressRepeatedMoviePresent(true, false) &&
+            !deadlock_mvm::ShouldSuppressRepeatedMoviePresent(false, true) &&
+            !deadlock_mvm::ShouldSuppressRepeatedMoviePresent(false, false),
+        "movie cadence suppression requires both repeated camera and visual evidence");
+    Check(
+        deadlock_mvm::EditorPlacementModifiersMatch(0, 4) &&
+            deadlock_mvm::EditorPlacementModifiersMatch(1, 5) &&
+            !deadlock_mvm::EditorPlacementModifiersMatch(1, 4),
+        "modifier-free campath placement remains available while Shift is held");
+    Check(
+        deadlock_mvm::PlainReplayPauseModifiersMatch(0) &&
+            deadlock_mvm::PlainReplayPauseModifiersMatch(4) &&
+            !deadlock_mvm::PlainReplayPauseModifiersMatch(1) &&
+            !deadlock_mvm::PlainReplayPauseModifiersMatch(2) &&
+            !deadlock_mvm::PlainReplayPauseModifiersMatch(5) &&
+            !deadlock_mvm::PlainReplayPauseModifiersMatch(8),
+        "plain N replay pause remains available with Shift but no other modifier");
+    Check(deadlock_mvm::ShouldCaptureMovieFrame(0, 0) &&
+              deadlock_mvm::ShouldCaptureMovieFrame(721, 722) &&
+              !deadlock_mvm::ShouldCaptureMovieFrame(722, 722) &&
+              !deadlock_mvm::ShouldCaptureMovieFrame(723, 722),
+          "Chroma capture stops exactly at the World frame contract");
+    Check(
+        deadlock_mvm::IsGreenscreenFarPlaneDepth(0.0F, true) &&
+            deadlock_mvm::IsGreenscreenFarPlaneDepth(
+                deadlock_mvm::kGreenscreenFarDepthTolerance,
+                true) &&
+            !deadlock_mvm::IsGreenscreenFarPlaneDepth(0.001F, true) &&
+            deadlock_mvm::IsGreenscreenFarPlaneDepth(1.0F, false) &&
+            !deadlock_mvm::IsGreenscreenFarPlaneDepth(0.999F, false),
+        "Green Screen far-plane tolerance preserves non-background scene depth");
+    constexpr auto kTimingOffset = 14695981039346656037ULL;
+    const auto timing_a = deadlock_mvm::AppendReplayTimingDigest(
+        deadlock_mvm::AppendReplayTimingDigest(kTimingOffset, 1645), 1646);
+    const auto timing_b = deadlock_mvm::AppendReplayTimingDigest(
+        deadlock_mvm::AppendReplayTimingDigest(kTimingOffset, 1645), 1646);
+    const auto timing_out_of_order = deadlock_mvm::AppendReplayTimingDigest(
+        deadlock_mvm::AppendReplayTimingDigest(kTimingOffset, 1646), 1645);
+    Check(timing_a == timing_b && timing_a != timing_out_of_order,
+          "replay timing digest is deterministic and order-sensitive");
+    constexpr deadlock_mvm::CameraSample camera_a{1, 2, 3, 4, 5, 6, 70};
+    constexpr deadlock_mvm::CameraSample camera_b{1, 2, 3, 4, 5, 6, 71};
+    const auto camera_digest_a = deadlock_mvm::AppendRenderedCameraDigest(
+        kTimingOffset, camera_a);
+    const auto camera_digest_a_repeat = deadlock_mvm::AppendRenderedCameraDigest(
+        kTimingOffset, camera_a);
+    const auto camera_digest_b = deadlock_mvm::AppendRenderedCameraDigest(
+        kTimingOffset, camera_b);
+    Check(camera_digest_a == camera_digest_a_repeat && camera_digest_a != camera_digest_b,
+          "rendered camera digest covers position, angles, roll, and FOV deterministically");
+    constexpr auto all_pass_bytes = deadlock_mvm::MovieCaptureFramePayloadBytes(
+        1600, 900, true, true);
+    Check(
+        all_pass_bytes == 10'080'000u &&
+            deadlock_mvm::MovieCaptureQueueFrameCapacity(all_pass_bytes) == 8u &&
+            deadlock_mvm::MovieCaptureQueueFrameCapacity(
+                deadlock_mvm::MovieCaptureFramePayloadBytes(3840, 2160, true, true)) == 1u &&
+            deadlock_mvm::MovieCaptureQueueFrameCapacity(0) == 1u,
+        "movie capture queue absorbs write bursts within a strict memory budget");
+    Check(deadlock_mvm::MovieCaptureFramePayloadBytes(
+              std::numeric_limits<std::uint32_t>::max(),
+              std::numeric_limits<std::uint32_t>::max(), true, true) ==
+              std::numeric_limits<std::size_t>::max(),
+          "movie payload calculation saturates before multiplication can overflow");
+    constexpr auto full_hd = deadlock_mvm::ResolveMovieOutputDimensions(
+        deadlock_mvm::MovieOutputResolution::full_hd, 1600, 900);
+    constexpr auto native_size = deadlock_mvm::ResolveMovieOutputDimensions(
+        deadlock_mvm::MovieOutputResolution::game, 1600, 900);
+    constexpr auto exact_fit = deadlock_mvm::FitMovieResizeRegion(1600, 900, 1920, 1080);
+    constexpr auto pillar_fit = deadlock_mvm::FitMovieResizeRegion(1280, 1024, 1920, 1080);
+    Check(full_hd.width == 1920 && full_hd.height == 1080 &&
+              native_size.width == 1600 && native_size.height == 900 &&
+              exact_fit.x == 0 && exact_fit.y == 0 &&
+              exact_fit.width == 1920 && exact_fit.height == 1080 &&
+              pillar_fit.width == 1350 && pillar_fit.height == 1080 &&
+              pillar_fit.x == 285 &&
+              deadlock_mvm::MovieNearestSourceCoordinate(1919, 1920, 1600) == 1599,
+          "Full HD output preserves 16:9 and aspect-fits other game canvases deterministically");
+    constexpr auto recording_progress =
+        deadlock_mvm::ComputeMovieRecordingTickProgress(4028, 4861, 4653);
+    Check(recording_progress.completed == 625 &&
+              recording_progress.total == 833 &&
+              recording_progress.remaining == 208,
+          "recording progress reports completed, total, and remaining cinematic ticks");
     using deadlock_mvm::ShouldHideEditorUiDuringCinematic;
     using deadlock_mvm::ShouldOfferPlayCinematic;
     using deadlock_mvm::ShouldQueuePendingReplaySeek;
@@ -516,8 +626,9 @@ void ProtocolTests() {
     Check(!ShouldShowEditorUi(true, true, false) &&
               ShouldShowEditorUi(true, true, true) &&
               ShouldShowEditorUi(true, false, false) &&
-              !ShouldShowEditorUi(false, false, true),
-          "opening the interaction menu visibly overrides cinematic UI hiding");
+              ShouldShowEditorUi(false, false, true) &&
+              !ShouldShowEditorUi(false, false, false),
+          "opening the interaction menu visibly overrides cinematic and presentation hiding");
     Check(ShouldLockReplayTimelineInput(false, false) &&
               ShouldLockReplayTimelineInput(false, true) &&
               !ShouldLockReplayTimelineInput(true, true) &&
@@ -743,6 +854,34 @@ void ProtocolTests() {
               popped_action.replay_session_generation == 18,
           "current connection epoch still transfers editor actions");
 
+    deadlock_mvm::SmvmActionPayload slider_action{};
+    slider_action.type = deadlock_mvm::SmvmActionType::set_custom_fog_value;
+    slider_action.index = 0;
+    slider_action.value = 100.0;
+    slider_action.replay_session_generation = 18;
+    Check(action_queue.TryPush(slider_action, second_generation),
+          "first continuous slider value queues");
+    slider_action.value = 250.0;
+    Check(action_queue.TryPush(slider_action, second_generation) &&
+              action_queue.TryPop(popped_action) && popped_action.value == 250.0,
+          "adjacent continuous slider values coalesce to the newest value");
+    slider_action.index = 1;
+    slider_action.value = 500.0;
+    Check(action_queue.TryPush(slider_action, second_generation),
+          "a different slider remains a distinct action");
+    queued_action.type = deadlock_mvm::SmvmActionType::reset_custom_fog;
+    Check(action_queue.TryPush(queued_action, second_generation),
+          "a reset action queues as an ordering barrier");
+    slider_action.index = 1;
+    slider_action.value = 750.0;
+    Check(action_queue.TryPush(slider_action, second_generation),
+          "continuous edits after a reset do not rewrite pre-reset values");
+    Check(action_queue.TryPop(popped_action) && popped_action.value == 500.0 &&
+              action_queue.TryPop(popped_action) &&
+              popped_action.type == deadlock_mvm::SmvmActionType::reset_custom_fog &&
+              action_queue.TryPop(popped_action) && popped_action.value == 750.0,
+          "continuous edit ordering barriers are preserved");
+
     const auto ready_capture = deadlock_mvm::SmvmCaptureAvailability{
         true, true, true, true, true, true, true, true, false, false};
     Check(deadlock_mvm::CaptureRejectionFor(ready_capture) ==
@@ -838,6 +977,11 @@ void ProtocolTests() {
     Check(timed_out_edit == deadlock_mvm::OptimisticEditResult::timed_out &&
               optimistic_value == 75.0F && optimistic_since < 0.0,
           "slider fails back to the authoritative value after an unacknowledged edit");
+    Check(deadlock_mvm::ResolveMenuPointerButtonDown(
+              true, false, false, true) &&
+              !deadlock_mvm::ResolveMenuPointerButtonDown(
+                  false, true, true, true),
+          "a physical held button independently drives only an open modal menu");
 
     using namespace deadlock_mvm;
 
@@ -969,11 +1113,23 @@ void ProtocolTests() {
           "sample payload size is fixed");
     Check(ExpectedPayloadSize(MessageType::get_status) == 0, "status request has no payload");
     Check(sizeof(HeartbeatPayload) == 24, "heartbeat carries the replay clock calibration");
-    Check(sizeof(SmvmSnapshotPayload) == 744 &&
+    Check(sizeof(SmvmSnapshotPayload) == 1128 &&
               offsetof(SmvmSnapshotPayload, recording_profile_ack_generation) == 728 &&
               offsetof(SmvmSnapshotPayload, replay_session_generation) == 736 &&
+              offsetof(SmvmSnapshotPayload, movie_recording_flags) == 744 &&
+              offsetof(SmvmSnapshotPayload, movie_recording_name) == 748 &&
+              offsetof(SmvmSnapshotPayload, movie_recording_reserved) == 812 &&
+              offsetof(SmvmSnapshotPayload, movie_recording_fps) == 816 &&
+              offsetof(SmvmSnapshotPayload, movie_capture_pass_flags) == 828 &&
+              offsetof(SmvmSnapshotPayload, custom_fog_start) == 840 &&
+              offsetof(SmvmSnapshotPayload, movie_capture_path) == 912 &&
+              offsetof(SmvmSnapshotPayload, movie_output_resolution) == 1104 &&
+              offsetof(SmvmSnapshotPayload, movie_active_pass_flags) == 1108 &&
+              offsetof(SmvmSnapshotPayload, movie_compositing_stage) == 1112 &&
+              offsetof(SmvmSnapshotPayload, movie_capture_audio) == 1116 &&
+              offsetof(SmvmSnapshotPayload, movie_expected_frame_count) == 1120 &&
               sizeof(StatusPayload) == 272,
-          "SMVM v16 snapshot v9 and status layouts are fixed");
+          "SMVM v24 snapshot v13 and status layouts are fixed");
     Check(ExpectedPayloadSize(MessageType::set_roll_override) == sizeof(RollPayload),
           "roll override payload is one narrowly typed value");
     Check(ValidatePayloadSize(MessageType::prepare_camera_observation, 0),
@@ -991,7 +1147,7 @@ void ProtocolTests() {
           "fixed SMVM snapshot payload is accepted");
 
     SmvmSnapshotPayload snapshot{};
-    snapshot.snapshot_version = 9;
+    snapshot.snapshot_version = 13;
     snapshot.recording_profile_ack_generation = 0x1020304050607080ULL;
     snapshot.replay_session_generation = 17;
     snapshot.current_tick = -1;
@@ -1020,7 +1176,96 @@ void ProtocolTests() {
     snapshot.status_hud_anchor = SmvmNotificationAnchor::top_right;
     snapshot.status_hud_scale = 1.0;
     snapshot.status_hud_opacity = 0.92;
+    snapshot.movie_recording_fps = 60;
+    snapshot.movie_recording_preset = MovieRecordingPreset::edit_sequence;
+    snapshot.movie_output_mode = MovieOutputMode::image_sequence;
+    snapshot.movie_capture_pass_flags = movie_capture_pass_beauty;
+    snapshot.movie_output_resolution = MovieOutputResolution::game;
+    snapshot.movie_active_pass_flags = movie_capture_pass_beauty;
+    snapshot.movie_compositing_stage = MovieCompositingStage::none;
+    snapshot.movie_capture_audio = 1;
+    snapshot.custom_fog_start = 0.0;
+    snapshot.custom_fog_end = 4000.0;
+    snapshot.custom_fog_max_density = 0.65;
+    snapshot.custom_fog_exponent = 1.0;
+    snapshot.greenscreen_color_rgb = 0x00FF00u;
     Check(ValidateSmvmSnapshotPayload(snapshot), "well-formed immutable SMVM snapshot is accepted");
+    snapshot.movie_compositing_stage = MovieCompositingStage::chroma;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "Chroma synchronization requires a nonzero World frame target");
+    snapshot.movie_expected_frame_count = 722;
+    Check(ValidateSmvmSnapshotPayload(snapshot),
+          "Chroma synchronization accepts the bounded World frame target");
+    snapshot.movie_compositing_stage = MovieCompositingStage::none;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "non-Chroma snapshots cannot leak a stale frame target");
+    snapshot.movie_expected_frame_count = 0;
+    const auto fog_layers = deadlock_mvm::BuildCustomFogLayers(
+        100.0F, 3300.0F, 0.65F, 1.5F);
+    Check(fog_layers.front().device_depth > fog_layers.back().device_depth &&
+              fog_layers.front().incremental_alpha > 0.0F &&
+              std::abs(deadlock_mvm::CompositeFogOpacity(fog_layers) - 0.65F) < 0.0001F,
+          "native reversed-Z fog layers progress from near to far and reach the requested density");
+    const auto immediate_fog = deadlock_mvm::BuildCustomFogLayers(
+        -250.0F, 100.0F, 1.0F, 0.1F);
+    Check(immediate_fog.front().device_depth == 1.0F &&
+              deadlock_mvm::CompositeFogOpacity(immediate_fog) > 0.9999F,
+          "native fog clamps an in-camera start and can fully cover far world pixels");
+    const auto invalid_fog = deadlock_mvm::BuildCustomFogLayers(
+        1000.0F, 100.0F, 0.8F, 1.0F);
+    Check(deadlock_mvm::CompositeFogOpacity(invalid_fog) == 0.0F,
+          "invalid native fog ranges fail transparent");
+    snapshot.movie_capture_pass_flags = movie_capture_pass_none;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "movie snapshots cannot publish a zero-pass recording recipe");
+    snapshot.movie_capture_pass_flags = movie_capture_pass_beauty;
+    snapshot.movie_active_pass_flags = movie_capture_pass_none;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "movie snapshots cannot publish zero active passes");
+    snapshot.movie_active_pass_flags = movie_capture_pass_beauty;
+    snapshot.retired_camera_attachment_enabled = 1;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "retired player attachment state cannot re-enter the fixed snapshot");
+    snapshot.retired_camera_attachment_enabled = 0;
+    snapshot.movie_recording_flags = movie_recording_world_depth;
+    Check(ValidateSmvmSnapshotPayload(snapshot),
+          "native world-depth intent is accepted without inventing a console command");
+    snapshot.movie_recording_flags |= movie_recording_armed;
+    constexpr std::string_view capture_name{"capture_20260826_120000_000"};
+    std::copy(capture_name.begin(), capture_name.end(), snapshot.movie_recording_name.begin());
+    Check(ValidateSmvmSnapshotPayload(snapshot),
+          "armed cinematic recording requires a bounded DeadLockMVM capture name");
+    snapshot.movie_recording_flags &= ~movie_recording_armed;
+    snapshot.movie_recording_flags |= movie_recording_active;
+    Check(ValidateSmvmSnapshotPayload(snapshot),
+          "active recording preserves the same bounded DeadLockMVM capture name");
+    snapshot.movie_recording_flags &= ~movie_recording_active;
+    snapshot.movie_recording_flags |= movie_recording_finalizing;
+    Check(ValidateSmvmSnapshotPayload(snapshot),
+          "native WAV/TGA/AVI finalization preserves the bounded take name");
+    snapshot.movie_recording_flags &= ~movie_recording_finalizing;
+    snapshot.movie_recording_flags |= movie_recording_active;
+    snapshot.movie_recording_flags |= movie_recording_armed;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "a movie recording cannot be armed and active simultaneously");
+    snapshot.movie_recording_flags &= ~movie_recording_armed;
+    snapshot.movie_recording_name.front() = '\0';
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "active recording without a capture name fails closed");
+    snapshot.movie_recording_name = {};
+    snapshot.movie_recording_flags = movie_recording_none;
+    snapshot.movie_recording_preset = MovieRecordingPreset::greenscreen;
+    Check(ValidateSmvmSnapshotPayload(snapshot),
+          "dedicated greenscreen recording preset is protocol-valid");
+    snapshot.movie_recording_preset = MovieRecordingPreset::edit_sequence;
+    snapshot.movie_recording_flags = 1u << 31;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "unknown movie-recording flags fail closed");
+    snapshot.movie_recording_flags = movie_recording_none;
+    snapshot.movie_recording_reserved = 1;
+    Check(!ValidateSmvmSnapshotPayload(snapshot),
+          "reserved movie-recording snapshot bytes must remain zero");
+    snapshot.movie_recording_reserved = 0;
     Check(snapshot.roll_left_key == 'Z' && snapshot.roll_right_key == 'C' &&
               snapshot.roll_reset_key == 'R',
           "owner Z/C/R roll bindings survive native snapshot validation exactly");
@@ -1238,6 +1483,17 @@ void ProtocolTests() {
               !CanConsumeFreeCameraKeyboardInput(false, true, true, all_ready, true) &&
               !CanConsumeFreeCameraMouseInput(false, true, true, all_ready, true),
           "Free Camera motion is frozen across replay seek and camera rebase work");
+    Check(ResolveRecordingEscapeShortcut(true, true, false, true) ==
+              RecordingEscapeAction::stop_active_take &&
+              ResolveRecordingEscapeShortcut(true, true, true, false) ==
+              RecordingEscapeAction::cancel_armed_take &&
+              ResolveRecordingEscapeShortcut(true, true, false, false) ==
+              RecordingEscapeAction::none &&
+              ResolveRecordingEscapeShortcut(true, false, false, true) ==
+              RecordingEscapeAction::none &&
+              ResolveRecordingEscapeShortcut(false, true, false, true) ==
+              RecordingEscapeAction::none,
+          "plain Escape stops or cancels a movie take before normal camera-exit routing");
     Check(ResolveManualCameraShortcut(true, false, false, true, false, false, false) ==
               ManualCameraShortcutAction::enter_or_reacquire &&
               ResolveManualCameraShortcut(true, false, false, true, false, true, false) ==
@@ -1359,6 +1615,45 @@ void ProtocolTests() {
               ResolveMovieMakerShortcut(false, false, false, true, true, true, false) ==
                   MovieMakerShortcutAction::none,
           "fixed N and minus/plus shortcuts resolve only in their owned product states");
+    using deadlock_mvm::PlaybackSpeedShortcutAction;
+    using deadlock_mvm::ResolvePlaybackSpeedShortcut;
+    using deadlock_mvm::StepPlaybackSpeedPreset;
+    Check(ResolvePlaybackSpeedShortcut(false, true, true, false, false, true) ==
+              PlaybackSpeedShortcutAction::faster &&
+              ResolvePlaybackSpeedShortcut(true, false, true, false, false, true) ==
+                  PlaybackSpeedShortcutAction::slower &&
+              ResolvePlaybackSpeedShortcut(false, true, true, true, false, true) ==
+                  PlaybackSpeedShortcutAction::none &&
+              ResolvePlaybackSpeedShortcut(false, true, true, false, true, true) ==
+                  PlaybackSpeedShortcutAction::none &&
+              ResolvePlaybackSpeedShortcut(false, true, true, false, false, false) ==
+                  PlaybackSpeedShortcutAction::none &&
+              ResolvePlaybackSpeedShortcut(false, true, false, false, false, true) ==
+                  PlaybackSpeedShortcutAction::none,
+          "playback arrows defer to menu and text ownership and require an active replay");
+    const auto quarter_faster = StepPlaybackSpeedPreset(
+        0.25, PlaybackSpeedShortcutAction::faster);
+    const auto half_faster = StepPlaybackSpeedPreset(
+        0.5, PlaybackSpeedShortcutAction::faster);
+    const auto normal_faster = StepPlaybackSpeedPreset(
+        1.0, PlaybackSpeedShortcutAction::faster);
+    const auto double_faster = StepPlaybackSpeedPreset(
+        2.0, PlaybackSpeedShortcutAction::faster);
+    const auto quadruple_slower = StepPlaybackSpeedPreset(
+        4.0, PlaybackSpeedShortcutAction::slower);
+    const auto normal_slower = StepPlaybackSpeedPreset(
+        1.0, PlaybackSpeedShortcutAction::slower);
+    Check(quarter_faster == 0.5 && half_faster == 1.0 && normal_faster == 2.0 &&
+              double_faster == 4.0 && quadruple_slower == 2.0 && normal_slower == 0.5,
+          "left and right arrows traverse all five playback presets symmetrically");
+    Check(StepPlaybackSpeedPreset(0.3, PlaybackSpeedShortcutAction::faster) == 0.5 &&
+              StepPlaybackSpeedPreset(0.3, PlaybackSpeedShortcutAction::slower) == 0.25 &&
+              !StepPlaybackSpeedPreset(4.0, PlaybackSpeedShortcutAction::faster).has_value() &&
+              !StepPlaybackSpeedPreset(0.25, PlaybackSpeedShortcutAction::slower).has_value() &&
+              !StepPlaybackSpeedPreset(
+                  std::numeric_limits<double>::quiet_NaN(),
+                  PlaybackSpeedShortcutAction::faster).has_value(),
+          "playback preset stepping handles custom values, endpoints, and invalid state safely");
 
     const CampathPayloadHeader path_header{
         3, CampathInterpolation::smooth, CampathEasing::ease_in_out,
@@ -1443,6 +1738,107 @@ void ProtocolTests() {
           "whole-path smoothing accelerates and decelerates only at path endpoints");
 }
 
+void SliderWidgetTests() {
+    auto* context = ImGui::CreateContext();
+    Check(context != nullptr, "headless Dear ImGui slider test creates a context");
+    if (context == nullptr)
+        return;
+    ImGui::SetCurrentContext(context);
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(800.0F, 600.0F);
+    io.DeltaTime = 1.0F / 60.0F;
+    deadlock_mvm::smvm_theme::Fonts fonts{};
+    const auto fonts_ready = deadlock_mvm::smvm_theme::RebuildFontAtlas(fonts, 1.0F);
+    Check(fonts_ready && io.Fonts->Build(),
+          "headless slider test builds the same SMVM font atlas");
+    deadlock_mvm::smvm_theme::ApplySmvmStyle(1.0F);
+
+    auto current = 1000.0F;
+    auto output = current;
+    auto changed = false;
+    ImVec2 track_min{};
+    ImVec2 track_max{};
+    const auto frame = [&](const ImVec2 mouse, const bool down) {
+        io.AddMousePosEvent(mouse.x, mouse.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+        io.DeltaTime = 1.0F / 60.0F;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0F, 0.0F));
+        ImGui::SetNextWindowSize(ImVec2(620.0F, 100.0F));
+        ImGui::Begin(
+            "slider-test",
+            nullptr,
+            ImGuiWindowFlags_NoTitleBar |
+                ImGuiWindowFlags_NoResize |
+                ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_NoSavedSettings);
+        output = current;
+        changed = deadlock_mvm::smvm_theme::SliderInput(
+            "world-range",
+            current,
+            0.0F,
+            12000.0F,
+            output,
+            "%.1f",
+            true,
+            nullptr);
+        track_min = ImGui::GetItemRectMin();
+        track_max = ImGui::GetItemRectMax();
+        ImGui::End();
+        ImGui::Render();
+        if (changed)
+            current = output;
+    };
+
+    frame(ImVec2(0.0F, 0.0F), false);
+    const auto center = ImVec2(
+        (track_min.x + track_max.x) * 0.5F,
+        (track_min.y + track_max.y) * 0.5F);
+    frame(center, false);
+    frame(center, true);
+    const auto centered_output = output;
+    Check(changed && std::fabs(centered_output - 6000.0F) < 1.0F,
+          "the production slider maps a press to the absolute track position");
+    frame(ImVec2(center.x + 60.0F, center.y), true);
+    Check(changed && output > centered_output,
+          "the production slider changes during a synthetic held drag");
+    frame(ImVec2(center.x + 60.0F, center.y), false);
+    frame(ImVec2(center.x - 60.0F, center.y), false);
+    Check(!changed,
+          "the production slider stops changing after the held drag releases");
+    ImGui::DestroyContext(context);
+}
+
+void D3D11ContextHookPolicyTests() {
+    using deadlock_mvm::D3D11ContextInterfaceVersion;
+    Check(deadlock_mvm::D3D11ContextVtableEntryCount(
+              D3D11ContextInterfaceVersion::base) == 115,
+          "base D3D11 context shadow preserves all 115 entries");
+    Check(deadlock_mvm::D3D11ContextVtableEntryCount(
+              D3D11ContextInterfaceVersion::context4) == 149,
+          "Context4 shadow preserves all inherited and extended entries");
+    constexpr auto depth_mask = 0x0Eu;
+    Check(deadlock_mvm::NeedsDepthContextObservation(
+              true, false, false, 0x02u, 0x02u, depth_mask),
+          "depth observation arms before cinematic playback begins");
+    Check(deadlock_mvm::NeedsDepthContextObservation(
+              false, true, false, 0x08u, 0x08u, depth_mask),
+          "depth observation remains active throughout a depth-key take");
+    Check(deadlock_mvm::NeedsDepthContextObservation(
+              false, false, true, 0x0Fu, 0x01u, depth_mask),
+          "depth observation survives the synchronized World-to-Chroma gap");
+    Check(!deadlock_mvm::NeedsDepthContextObservation(
+              true, false, false, 0x01u, 0x01u, depth_mask),
+          "beauty-only takes do not install the context observer");
+    Check(!deadlock_mvm::NeedsDepthContextObservation(
+              false, false, false, 0x0Eu, 0x0Eu, depth_mask),
+          "depth observer is withdrawn outside an armed or active take");
+    Check(!deadlock_mvm::NeedsDepthContextObservation(
+              false, false, true, 0x01u, 0x0Eu, depth_mask),
+          "beauty-only compositing selection does not retain the observer");
+}
+
 void PipeAcceptPolicyTests() {
     using deadlock_mvm::InitialPipeAcceptAction;
     using deadlock_mvm::PipeAcceptProgress;
@@ -1491,6 +1887,10 @@ void InstalledClientTargetTests() {
     Check(length < path.size(), "installed client validation path fits the fixed buffer");
     if (length >= path.size())
         return;
+    // Movie fog no longer relies on volatile engine/client console strings or
+    // map entities. The portable layer-policy tests above validate its typed
+    // reversed-Z compositor; this exact-client gate remains scoped to the
+    // client hooks that actually depend on the installed image.
     const auto client = LoadLibraryExW(
         path.data(),
         nullptr,
@@ -1534,13 +1934,157 @@ void InstalledClientTargetTests() {
     FreeLibrary(client);
 }
 
+void InstalledEngineAudioTargetTests() {
+    std::array<wchar_t, 32768> path{};
+    const auto length = GetEnvironmentVariableW(
+        L"DEADLOCK_MVM_TEST_ENGINE_DLL",
+        path.data(),
+        static_cast<DWORD>(path.size()));
+    if (length == 0)
+        return;
+    Check(length < path.size(),
+          "installed engine audio validation path fits the fixed buffer");
+    if (length >= path.size())
+        return;
+
+    const auto engine = LoadLibraryExW(
+        path.data(),
+        nullptr,
+        DONT_RESOLVE_DLL_REFERENCES);
+    Check(engine != nullptr,
+          "installed engine image maps for read-only movie-audio validation");
+    if (engine == nullptr)
+        return;
+
+    const auto* const base = reinterpret_cast<const std::uint8_t*>(engine);
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    Check(dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0,
+          "installed engine has a valid DOS header");
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+        FreeLibrary(engine);
+        return;
+    }
+    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+        base + dos->e_lfanew);
+    Check(nt->Signature == IMAGE_NT_SIGNATURE &&
+              nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+          "installed engine has a valid PE32+ header");
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        FreeLibrary(engine);
+        return;
+    }
+
+    const std::uint8_t* text = nullptr;
+    std::size_t text_size = 0;
+    const auto* const sections = IMAGE_FIRST_SECTION(nt);
+    for (std::uint16_t index = 0;
+         index < nt->FileHeader.NumberOfSections;
+         ++index) {
+        const auto& section = sections[index];
+        if (std::memcmp(section.Name, ".text", 5) != 0)
+            continue;
+        const auto size = static_cast<std::size_t>(
+            section.Misc.VirtualSize > section.SizeOfRawData
+                ? section.Misc.VirtualSize
+                : section.SizeOfRawData);
+        if (section.VirtualAddress <= nt->OptionalHeader.SizeOfImage &&
+            size <= nt->OptionalHeader.SizeOfImage - section.VirtualAddress) {
+            text = base + section.VirtualAddress;
+            text_size = size;
+        }
+        break;
+    }
+    Check(text != nullptr && text_size != 0,
+          "installed engine exposes a bounded text section");
+    if (text != nullptr && text_size != 0) {
+        const auto pattern = deadlock_mvm::ParsePattern(
+            deadlock_mvm::kEngineMovieAudioServicePattern);
+        Check(pattern.has_value(),
+              "movie-audio service signature parses");
+        if (pattern) {
+            const auto hits = deadlock_mvm::FindPattern(
+                text,
+                text_size,
+                *pattern,
+                2);
+            Check(hits.size() == 1,
+                  "installed engine uniquely resolves the movie-audio service");
+        }
+    }
+    FreeLibrary(engine);
+}
+
+void LibgmaviTests() {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("deadlockmvm-libgmavi-" + std::to_string(GetCurrentProcessId()) + ".avi");
+    std::error_code ignored{};
+    std::filesystem::remove(path, ignored);
+    auto* writer = gmav_open(path.string().c_str(), 2, 2, 120);
+    Check(writer != nullptr, "libgmavi opens a deterministic 120 FPS AVI pass");
+    if (writer == nullptr)
+        return;
+    std::array<std::uint8_t, 16> first{
+        0, 0, 255, 0, 255, 0,
+        0, 0,
+        255, 0, 0, 255, 255, 255,
+        0, 0,
+    };
+    auto second = first;
+    std::reverse(second.begin(), second.end());
+    Check(gmav_add(writer, first.data()) && gmav_add(writer, second.data()),
+          "libgmavi accepts synchronized uncompressed BGR frames");
+    Check(gmav_finish(writer), "libgmavi finalizes its AVI indices and headers");
+
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    Check(static_cast<bool>(stream) && stream.tellg() > 4096,
+          "libgmavi produces a non-empty AVI artifact");
+    if (stream) {
+        stream.seekg(0, std::ios::beg);
+        std::vector<std::uint8_t> bytes(
+            static_cast<std::size_t>(std::filesystem::file_size(path)));
+        stream.read(reinterpret_cast<char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+        std::uint32_t main_frames = 0;
+        std::uint32_t stream_frames = 0;
+        if (bytes.size() >= 0x90) {
+            std::memcpy(&main_frames, bytes.data() + 0x30, sizeof(main_frames));
+            std::memcpy(&stream_frames, bytes.data() + 0x8C, sizeof(stream_frames));
+        }
+        Check(main_frames == 2 && stream_frames == 2,
+              "libgmavi records both main-header and stream-header frame counts");
+    }
+    stream.close();
+    std::filesystem::remove(path, ignored);
+}
+
 } // namespace
 
 int main() {
+    using namespace deadlock_mvm;
+    Check(ShouldEnterCleanFootage(false, true), "F10 hides a visible editor");
+    Check(!ShouldEnterCleanFootage(true, false), "F10 restores the editor from clean footage");
+    Check(!ShouldEnterCleanFootage(false, false), "F10 restores the editor from Deadlock HUD mode");
+    Check(!ShouldRetryCameraStartup(false, ErrorCode::client_module_missing, true, false),
+          "slow startup waits without resolving an absent client");
+    Check(ShouldRetryCameraStartup(false, ErrorCode::client_module_missing, true, true),
+          "client arrival recovers camera startup after the initial timeout");
+    Check(!ShouldRetryCameraStartup(true, ErrorCode::client_module_missing, true, true),
+          "resolved camera targets are never rescanned");
+    Check(!ShouldRetryCameraStartup(false, ErrorCode::client_module_missing, false, true),
+          "startup recovery requires a validated host handshake");
+    for (const auto error : {ErrorCode::signature_missing, ErrorCode::signature_ambiguous,
+                            ErrorCode::hook_runtime_invalid, ErrorCode::protocol_error})
+        Check(!ShouldRetryCameraStartup(false, error, true, true),
+              "startup recovery preserves hard validation failures");
     PipeAcceptPolicyTests();
     PatternTests();
+    SliderWidgetTests();
+    D3D11ContextHookPolicyTests();
     InstalledClientTargetTests();
+    InstalledEngineAudioTargetTests();
     ProtocolTests();
+    LibgmaviTests();
     if (failures == 0)
         std::cout << "DeadlockMVM.Native.Tests PASS\n";
     return failures == 0 ? 0 : 1;

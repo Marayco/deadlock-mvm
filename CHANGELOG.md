@@ -2,6 +2,176 @@
 
 All notable product changes are documented here. Versions follow semantic versioning.
 
+## [Unreleased]
+
+### Movie recording
+
+- Fixed the remaining zero-frame Green Screen lifecycle failure reproduced by
+  the owner's `t2008-2112` and `t1721-1872` takes. The validated World D3D11
+  depth surface now remains observed and retained throughout the synchronized
+  World-to-Chroma batch, including finalization and the inter-pass seek. This
+  lets blank-world preserve subjects while the native compositor fills untouched
+  pixels green instead of timing out before frame 0. Campath playback still waits
+  for both writer startup and physical visual-pass readiness.
+- Native finalization now rejects zero-frame or explicitly incomplete visual
+  passes instead of writing a misleading `Status: complete`. A failed Chroma
+  startup also writes `COMPOSITING_TAKE.txt`, identifying the missing layer and
+  preserving the completed World/Depth evidence.
+- Suppressed Presents only when both the authoritative rendered-camera sequence
+  and sampled rendered image are unchanged. New world animation under a
+  stationary camera and intentional holds remain intact, while confirmed
+  writer-pressure duplicates no longer become small AVI stutters.
+- Split the compositing report into visual-layer and audio results. Missing
+  Green Screen is now reported explicitly, while aligned World, Z-Depth, and
+  Green Screen can be identified even when WAV remains empty.
+- Kept an active Campath transaction authoritative through capture-induced
+  VConsole silence. The validated native replay clock and exact replay-session
+  lease now keep manual Free Camera input locked until telemetry recovers,
+  instead of publishing `ReplayGateClosed` in the middle of an offline take.
+- Made real Campath ownership loss fail closed: replay replacement, native
+  replay-gate loss, or an authoritative replay end cancels manual camera intent
+  and stops the current recording/pass. Compositing now ignores only a stale
+  `Completed` event from the previous pass; errors are never treated as stale.
+- Kept Escape/Stop Campath reachable during a transient VConsole reconnect by
+  treating it as a presentation-replay inverse rather than a forward mutation.
+- Removed the automatic Movie Setup popup at the cinematic Space gate. `Tab`
+  is now the only way to open it, and its user-facing labels/help text are
+  shorter: Record, World, Depth, Depth Video, and Green Screen.
+- Made plain `Escape` an always-reachable recording interrupt. An armed take
+  cancels before output; an active take pauses replay transport, stops Campath,
+  drains/finalizes the current pass, and cancels the automatic Chroma replay
+  without exiting Free Camera. The non-recording Escape behavior is unchanged.
+- Added a persisted **Full HD - 1920x1080** output canvas independent from the
+  Deadlock window. Color/Chroma uses bounded separable bilinear scaling;
+  Z-Depth uses nearest-neighbor scaling to preserve discontinuities. The native
+  writer reports source/output dimensions and absorbs conversion pressure
+  without dropping frames.
+- Reworked Compositing into one synchronized two-play transaction: Pass 1
+  records World + Z-Depth + WAV, then DeadLockMVM seeks and replays the exact
+  Campath for a no-duplicate-audio Chroma pass. Finished groups use
+  `world.avi`, `zdepth.avi`, `chroma.avi`, `world.wav`, and a
+  `COMPOSITING_TAKE.txt` frame/tick alignment report.
+- Replaced the ambiguous recording panel with one compact three-page **Movie Setup**
+  menu for Record, Passes, and Look.
+- Made capture FPS a persisted 1-1000 numeric setting with common quick choices
+  instead of a 600-FPS toggle, and added Edit Sequence, Fast AVI, Compositing,
+  Custom, and dedicated Greenscreen profiles.
+- Added validated TGA/WAV, direct uncompressed libgmavi AVI, Both, depth PFM,
+  depth-preview AVI, and dedicated Free Camera greenscreen output under a persistent,
+  user-selectable capture root.
+- Replaced the ineffective far-depth key with a dedicated Free Camera plate:
+  world geometry, sky, and viewmodel are hidden; a reversed-Z draw fills clear
+  background pixels green; and the exact composited backbuffer is written to
+  `_chroma.avi`. World and Chroma remain physically separate renders and are
+  combined through the synchronized two-play transaction.
+- Replaced the physically empty generic `startmovie`/MOD-staging route with a
+  first-party 24-bit TGA writer and a unique, fail-closed bridge to Deadlock's
+  internal synchronized movie-audio sink. WAV is written directly into the
+  chosen take; audio resolver failure is visible while video continues. The
+  native compatibility suite independently requires that signature to resolve
+  exactly once in the installed `engine2.dll` image.
+- Native finalization parses RIFF/WAVE chunks and rejects header-only or
+  malformed audio. Its report includes channels, sample rate, bit depth, audio
+  duration, TGA duration, selected cinematic speed, and A/V timing.
+- Reworked native high-rate buffering around a strict 96 MiB payload budget
+  (1-8 frames), removed redundant per-AVI frame seeks, replaced the depth
+  preview's per-pixel general exponent with equivalent square roots, and added
+  queue wait/readback/write telemetry plus an explicit cadence warning to each
+  take manifest. Contiguous TGA frames now use one bulk payload write instead of
+  one write per scanline. These changes target the measured periodic
+  duplicate-frame runs without hiding them or allowing unbounded memory growth.
+- Recorded owner acceptance of visible fog from the 300 FPS `t1682-1832` take;
+  fog and the libgmavi multi-pass writer are now closed product items.
+- Recorded owner acceptance of smooth 600 FPS FluxFrame playback and clean time
+  remapping from `t1645-1738`. Its 868-frame Beauty stream had only four sampled
+  visual repeats, closing the AVIDEMO/high-FPS task-list item while leaving the
+  replacement WAV bridge as a focused runtime acceptance check.
+- Scoped the primary writer interval to cinematic playback: Start now arms a
+  take, the fresh Space boundary activates it, and completion/stop/error
+  finalizes it automatically without recording seek/prompt frames.
+- Made Movie Setup close terminal: a failed post-cinematic Free Camera pointer
+  reacquire reports its typed status and waits for F2 instead of reopening the
+  modal over the finished take.
+- Made `Tab` an unconditional Movie Setup recovery route during a replay. The
+  menu can render and receive input even after an accidental F8, Clean Footage,
+  or stale owner transition has hidden the timeline, then reasserts SRC2MVM UI.
+- Prevented empty-pass recordings, retained the last take folder after
+  finalization, added replay/tick/FPS/timestamp output names, and added a
+  current-resolution raw-AVI storage estimate.
+- Kept the low-level pointer hook as startup/error fallback only. A healthy
+  native game-window procedure now receives the ordinary press/release stream,
+  holds capture outside the track, and drives archive-proven absolute-position
+  `InvisibleButton` sliders; optimistic updates still coalesce at the host.
+- Replaced the repeatedly disproven console/entity fog candidates with a
+  first-party D3D11 world-depth compositor. It batches 64 reversed-Z opacity
+  layers into one draw before Beauty capture, works independently of Deadlock
+  post-processing, leaves raw depth unchanged, and still requires physical
+  rendered acceptance on the owner replay.
+- Removed the Camera tab and selected-player attachment/bone-offset feature;
+  Campaths now always replay at their placed world-space coordinates.
+- Armed takes now publish and confirm the native writer before replay resume and
+  preserve the selected cinematic `host_timescale`; quarter/half-speed paths no
+  longer become unwanted 1x clips.
+- Added pre-overlay D3D11 color/depth capture, explicit depth/AVI/failure
+  status, reusable buffers, memory-budgeted lossless back-pressure, and a per-take
+  manifest.
+- Added a non-burned-in completed/total/remaining tick banner, retained every
+  offline Present, and decoupled Beauty AVI completion from partial depth.
+- Replaced the earlier crashing immediate-context depth observer after finding
+  its truncated Context4 shadow table and pre-drain original-pointer clear. The
+  corrected observer is take-scoped, preserves the actual Context1-4 table size,
+  calls the original first, and retains it until callbacks drain.
+- Made AVI completion provable per pass: working files remain `.partial.avi`,
+  incomplete output is named `_PARTIAL_<written>-of-<observed>.avi`, and the
+  overlay/manifest report independent Beauty, PFM, depth-preview, and greenscreen
+  counts. Depth-preview AVI now uses display gamma while PFM stays raw.
+- Replaced all per-frame overlay and Dear ImGui `D3D11_MAP_WRITE_DISCARD`
+  uploads with stable default buffers, content-aware upload reuse, and bounded
+  UI generation. Seek/recording UI updates at 30 Hz, other UI at about 60 Hz,
+  and seek frames omit moving campath geometry instead of feeding Deadlock's
+  32,767-entry `CVertexBufferDx11` registry at uncapped Present rate.
+- Audited the owner's later 903-frame all-pass take: World Depth is coherent,
+  the experimental depth key is not a usable matte, and 233 consecutive Beauty
+  frames are exact duplicates (longest run 15). Writer completion is proven,
+  but HLAE-grade motion cadence is not.
+- Audited the owner's 1491-frame `t2333-2492` all-pass take: all three 600 FPS
+  AVIs and all PFM frames finalize, but the sampled depth key is byte-identical
+  to Beauty, the audio folder is empty, and 291 repeated camera-sequence
+  Presents remain. The libgmavi writer core is proven; useful greenscreen,
+  A/V completion, and high-FPS cadence are not.
+- Added a post-capture rule-of-thirds guide, typed `mvm_fog_custom` UI,
+  Free Camera depth-key preview, and persistent movie setup.
+- Added complete libgmavi attribution/package checks and hardened its cleanup,
+  frame-count headers, validation, and DWORD scanline alignment.
+- Advanced the wire contract to protocol v24 and snapshot v13 (1128 bytes).
+  Chroma now receives the finalized World frame count, stops on that exact
+  boundary, and records order-sensitive per-frame replay-tick and rendered-camera
+  digests.
+- Green Screen now uses Deadlock's blank-world path and removes particles,
+  ropes, tracers, and decals before the native far-plane key fill. The take
+  report rejects empty 44-byte WAV headers and timing-digest mismatches.
+
+### Replay timing and input
+
+- Allowed modifier-free campath placement bindings such as Mouse3 to fire while
+  Shift boost or another movement modifier is held. Explicit bindings such as
+  Ctrl+Mouse3 still require their configured modifier.
+- Added guarded `Left Arrow` / `Right Arrow` stepping across
+  `1/4x`, `1/2x`, `1x`, `2x`, and `4x`, including nearest-direction handling
+  for custom speeds and no repeat stepping.
+- Prevented fixed `N` and `-/+` movie-maker shortcuts from firing while the Tab
+  menu owns text/edit input.
+- Kept fixed `N` Pause/Resume reachable while Shift boost is held; Ctrl, Alt,
+  Windows-key, and explicitly configured modifier chords remain strict.
+- Corrected Green Screen output after the `t1601-1793` physical take exposed a
+  fully black Chroma AVI. Chroma now captures the retained world depth, applies
+  the selected key color again on the bounded writer thread, uses a tiny
+  reversed-Z far-plane tolerance for the live draw, and reports key/subject
+  coverage. A black or solid-key plate can no longer pass group validation.
+- Added a movie-only one-tick preroll seek before both World and Chroma runs.
+  Each pass now resumes into Campath 1 from the same exact paused boundary;
+  normal non-recording playback keeps its existing near-start tolerance.
+
 ## [1.0.0] - 2026-08-26
 
 ### Replay workflow

@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a replay, camera, editor, or recording problem.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Deadlock MVM version
+      placeholder: "1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include replay ticks and capture settings when relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Game and system
+      description: Deadlock build/date, Windows version, GPU, and whether the problem happens without Deadlock MVM.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs and screenshots
+      description: Attach relevant launcher.log or console.log excerpts. Review local paths and other personal details before posting.

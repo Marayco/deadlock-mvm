@@ -1,25 +1,19 @@
 # Deadlock MVM
 
-A cinematic camera and recording tool for Deadlock replays.
+An in-game cinematic camera for Deadlock replays. Free camera, smooth camera paths, replay controls, and experimental recording tools.
 
-Frame a shot, place camera keyframes, and turn replay moments into smooth camera moves. Edit inside the game with control over timing, field of view, roll, and presentation.
+## Download
 
-## Features
+**[Download 1.0 for Windows](https://github.com/m4rc3lsowhat/Deadlock-MVM/releases/latest)**
 
-- **Free camera** — mouse look, adjustable movement speed, FOV, and roll, including while the replay is paused.
-- **Camera paths** — linear and smooth interpolation, keyframe editing, undo/redo, and saved shots.
-- **Replay controls** — precise seeking, tick stepping, pause, and playback speed.
-- **Clean presentation** — hide the editor and game HUD, with controls for health bars, outlines, and near-camera fading.
-- **Movie Setup** — selectable capture rates, AVI and image-sequence output, depth passes, fog, and green-screen controls in the development build.
+Extract the whole ZIP and run `DeadlockMVM.Launcher.exe`. Requires Windows x64, Deadlock in Direct3D 11, and the Visual C++ x64 runtime. .NET is included.
+
+For local replays only; keep the launcher's default `-insecure` setting.
 
 ## Status
 
-The camera and replay workflow is working. Recording is still in development: audio and synchronized green-screen passes need further validation before they can be relied on for a finished edit.
+Still rough in places. Built-in audio and green-screen recording are experimental. Camera/UI recovery and blue character tint when pausing during slides are known issues.
 
-The tagged release is **v1.0.0**. A downloadable binary release has not been published yet.
+[Report a bug](https://github.com/m4rc3lsowhat/Deadlock-MVM/issues) · [Releases](https://github.com/m4rc3lsowhat/Deadlock-MVM/releases) · [Build instructions](BUILDING.md)
 
-## Requirements
-
-Windows x64, Deadlock running with Direct3D 11, the .NET 8 Desktop Runtime, and the Visual C++ x64 runtime.
-
-Made for local replay editing using the launcher's insecure mode.
+Uses Dear ImGui and libgmavi; see [third-party notices](THIRD_PARTY_NOTICES.md). Not affiliated with Valve.
