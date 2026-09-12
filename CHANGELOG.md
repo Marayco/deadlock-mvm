@@ -4,8 +4,60 @@ All notable product changes are documented here. Versions follow semantic versio
 
 ## [Unreleased]
 
+### Game compatibility
+
+- Re-validated every native game-binary dependency against the 2026-09-11
+  Deadlock update (client 6689; `client.dll` 54,493,336 bytes,
+  `TDS=0x6AA44B1C`). All camera-manager, local-pawn, camera-update,
+  render-factory, movie-audio, creep-healthbar, and tower-outline patterns
+  still resolve uniquely, and the encoded struct offsets (pawn handle
+  `+0x6BC`, render factory `+0x1EDA8`/`+0xA8`, global-vars
+  `+0x30/+0x44/+0x54`, entity stride `0x70`) are unchanged. No signature or
+  offset source changes were required.
+- Refreshed the documented resolver baseline (RVAs and build fingerprint) in
+  `LiveVerify RESOLVE` and `tools/research/native_backend.md`. Runtime
+  compatibility is decided by signature resolution, not these RVAs.
+
 ### Movie recording
 
+- Added a live, depth-based **depth of field** to the in-house look pipeline.
+  It is an entry in the effects list next to Fog/Color/Bloom/Sharpen/Vignette/
+  Grain (CapsLock > Home); enabling it reveals Focus / Defocus / Max blur.
+  It reuses the observed world-depth surface (now retained for the effect) and
+  is applied to the live image and therefore the recorded World/Beauty pass.
+  If the engine depth surface is not shader-readable the effect stays off
+  instead of sampling color as depth, and it is held out of the Green Screen
+  plate. Implemented as `LookDofParameters` + a fourth shader tap in
+  `look_pipeline.hlsl`; verified by the WARP `DeadlockMVM.Look.Tests` DoF case.
+- Depth of field now works when the engine depth is a typed surface (the common
+  D32_FLOAT case): `AcquireObservedWorldDepthShaderResourceView` falls back to
+  copying the depth into a typeless, shader-readable texture before building the
+  SRV. The Look page shows **Depth available.** so the owner can confirm the
+  effect has a depth source; verified by a new WARP capture test that acquires a
+  sampleable view from a typed D32_FLOAT depth.
+- Fixed depth of field being silently skipped when the Reshade look was neutral
+  (the owner's case). The look pipeline's initialize/fetch-backbuffer gate only
+  ran for a non-neutral `ShouldApplyBeautyLook` request, so a DoF-only request
+  reached `Process` with a null backbuffer and never drew. The gate now also
+  opens for an active DoF request, and the pass refuses to run without a real
+  backbuffer.
+- Fixed the recurring synchronized-take start abort, "Replay changed or did
+  not confirm pause after landing at the Campath start tick". A Campath start
+  now skips its one-tick preroll seek only when the authoritative transport is
+  already paused at the boundary; a stale or genuinely playing state issues the
+  real seek so Deadlock produces landing and pause acknowledgements. Previously
+  a paused replay with a stale playing state accepted the boundary as landed,
+  the redundant `demo_pause` printed no console line, and the take failed at
+  the 2 s confirmation timeout while the replay resumed.
+- An issued seek now records the authoritative position it started from and
+  cannot land on that same pre-skip sample, even when the requested tick is
+  within the landing tolerance. A one-tick movie preroll previously completed
+  instantly and ran Free Roam recovery while Deadlock was still skipping, which
+  failed the start as `ObserverNotRoaming` and left normal replay playing. A
+  movie start also now requires the explicit `Demo Skipping finished`
+  acknowledgement instead of a poll inside the tolerance window, and rejects a
+  late completion line from the previous seek ("played perfectly when not
+  recording" pointed at exactly this recording-only preroll path).
 - Fixed the remaining zero-frame Green Screen lifecycle failure reproduced by
   the owner's `t2008-2112` and `t1721-1872` takes. The validated World D3D11
   depth surface now remains observed and retained throughout the synchronized
@@ -17,10 +69,18 @@ All notable product changes are documented here. Versions follow semantic versio
   passes instead of writing a misleading `Status: complete`. A failed Chroma
   startup also writes `COMPOSITING_TAKE.txt`, identifying the missing layer and
   preserving the completed World/Depth evidence.
-- Suppressed Presents only when both the authoritative rendered-camera sequence
-  and sampled rendered image are unchanged. New world animation under a
-  stationary camera and intentional holds remain intact, while confirmed
-  writer-pressure duplicates no longer become small AVI stutters.
+- Preserved the capture timebase: every Present now reaches the writer while a
+  take is active. Repeated cadence is still counted and warned about, but
+  suppressing repeats removed real replay time under `host_framerate` and made
+  the AVI shorter and faster than the recorded tick span (the `t1586-1645` take
+  wrote 222 of 272 Presents: 0.74 s against 0.91 s of replay).
+- Native audio finalization now walks RIFF chunks and rejects header-only WAV
+  output, so Deadlock's 44-byte no-sample header reports `movie audio output has
+  no samples` instead of `WAV present: yes` with no error.
+- Bounded the synchronized Chroma pass by the World pass's last replay tick as
+  well as its frame count, and reject a Green Screen plate whose sampled frames
+  are more than half repeats. The `t1586-1645` chroma AVI was 221/222 identical
+  frames and now fails validation as a static plate instead of passing.
 - Split the compositing report into visual-layer and audio results. Missing
   Green Screen is now reported explicitly, while aligned World, Z-Depth, and
   Green Screen can be identified even when WAV remains empty.
@@ -150,9 +210,40 @@ All notable product changes are documented here. Versions follow semantic versio
 - Green Screen now uses Deadlock's blank-world path and removes particles,
   ropes, tracers, and decals before the native far-plane key fill. The take
   report rejects empty 44-byte WAV headers and timing-digest mismatches.
+- Fixed recorded AVIs reporting **0 kbps** (and looking empty) in Windows and
+  some editors. libgmavi filled `avih.maxBytesPerSec` with the raw byte rate
+  (about 1.87 GB/s for 1080p at 300 FPS), which overflows the signed 32-bit
+  `x8` math consumers use for the bit rate. The field is now capped at
+  `0x0FFFFFFF` like reference muxers, and `avih.suggestedBufferSize` carries
+  the aligned frame size. The CAMPATHS tab also shows the clip length for the
+  keyframed tick span (`2 keyframes | clip 0.4 s`), so a short path is visible
+  before recording. A sub-second path produces a sub-second AVI; Windows
+  displays any sub-second length as `00:00:00` because it truncates to whole
+  seconds, not because the frames are missing.
+- Saved AVIs now declare the **cinematic playback rate instead of the raw
+  sampling rate**. `host_framerate` fixes how many frames sample each game-time
+  second, but the writer declared that same rate on the AVI, so a slowed-down
+  preview was saved as a real-time clip: a 25-tick path at 300 FPS and 0.25x
+  became a 0.42 s file that "ended nearly instantly". The writer now declares
+  `capture_fps x cinematic_speed` (300 x 0.25 = 75 FPS), so the file lasts as
+  long as the preview and plays in slow motion out of the box (same take:
+  125 frames / 75 FPS = 1.67 s). The RECORD page shows the clip rate and speed
+  (`75 FPS clip at 0.25x speed`), and `deadlockmvm_capture.txt` reports the
+  sampling rate on its own line. Verified by a unit test over the rate math and
+  a Windows property readback of a take copy with the new header.
 
 ### Replay timing and input
 
+- Added native **Deadlock developer console** passthrough. Pressing the engine
+  console key (grave/backquote) while the SMVM menu is closed hands the keyboard
+  back to Deadlock and forwards that same key, so the game's own console opens
+  and accepts typing without suppression. Pressing the key again re-takes SMVM
+  input. The game's console is no longer blocked by the Free Camera input
+  takeover, and no custom console is needed.
+- Made the fixed `-` and `+` camera-speed shortcuts share one modifier-free
+  binding: a held Shift is tolerated so the main-row `+` (Shift+`=`) and `-`
+  both fire, and the numpad `+`/`-` are aliases of `OemPlus`/`OemMinus`.
+  Ctrl, Alt, and Windows-key chords still require an explicit binding.
 - Allowed modifier-free campath placement bindings such as Mouse3 to fire while
   Shift boost or another movement modifier is held. Explicit bindings such as
   Ctrl+Mouse3 still require their configured modifier.
@@ -171,6 +262,27 @@ All notable product changes are documented here. Versions follow semantic versio
 - Added a movie-only one-tick preroll seek before both World and Chroma runs.
   Each pass now resumes into Campath 1 from the same exact paused boundary;
   normal non-recording playback keeps its existing near-start tolerance.
+
+### Launcher and tooling
+
+- Added a **CAMPATHS** tab to the in-game movie menu after PASSES. It revives
+  the path page (name, Save, Save As, Open, New, Close, keyframe list) and wires
+  the Save-As / Open-Path modals into the live frame, so a saved keyframe bunch
+  can be given a name instead of always writing "Untitled Path".
+- Added a **Save Path** button to the in-game Campath list that saves the whole
+  placed keyframe bunch in one action. It uses the existing managed save path,
+  which creates a new named file when the session has no saved file yet. An
+  unnamed path now opens the Save-As name prompt first.
+- Added a fast **Exit Deadlock** command. The launcher exposes
+  `EXIT DEADLOCK (FORCE)` next to Play while the game runs, and the in-game
+  effects panel (CapsLock > About) queues `exit_deadlock` so the game can be
+  force-closed without leaving the game. Both use the same process-name force
+  kill and log the terminated count.
+- Added an optional first-party **Developer Console** window themed for
+  Deadlock MVM. It attaches a read/command view to the already-owned VConsole
+  connection (`ReplayController.ConsoleLine` /
+  `SendConsoleCommand`) instead of opening a second socket, so replay telemetry
+  keeps working and the game's own developer console is left available.
 
 ## [1.0.0] - 2026-08-26
 

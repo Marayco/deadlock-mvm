@@ -50,47 +50,20 @@ jobs:
         shell: pwsh
         run: dotnet build DeadlockMVM.slnx -c Release
 
+      - name: Run managed Reshade regression checks
+        shell: pwsh
+        run: dotnet run --project ReshadeVerify/ReshadeVerify.csproj -c Release
+
+      - name: Verify keyboard editor and persistence
+        shell: pwsh
+        run: dotnet run --project KeyboardVerify/KeyboardVerify.csproj -c Release
+
       - name: Build developer verification tools
         shell: pwsh
         run: |
           dotnet build LiveVerify/LiveVerify.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "LiveVerify build failed." }
 
-      - name: Publish framework-dependent V1 package
+      - name: Build and verify portable download
         shell: pwsh
-        run: >-
-          dotnet publish
-          src/DeadlockMVM.Launcher/DeadlockMVM.Launcher.csproj
-          -c Release
-          -r win-x64
-          --self-contained false
-          -o artifacts/publish
-
-      - name: Verify package contract
-        shell: pwsh
-        run: |
-          $required = @(
-            'DeadlockMVM.Launcher.exe',
-            'DeadlockMVM.Launcher.dll',
-            'DeadlockMVM.Core.dll',
-            'DeadlockMVM.Native.dll',
-            'DeadlockMVM.Launcher.deps.json',
-            'DeadlockMVM.Launcher.runtimeconfig.json',
-            'THIRD_PARTY_NOTICES.md',
-            'THIRD_PARTY_LICENSES/DearImGui-LICENSE.txt',
-            'THIRD_PARTY_LICENSES/libgmavi-LICENSE.txt'
-          )
-          foreach ($relativePath in $required) {
-            $path = Join-Path 'artifacts/publish' $relativePath
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-              throw "Required publish artifact is missing: $relativePath"
-            }
-          }
-          $launcher = [Diagnostics.FileVersionInfo]::GetVersionInfo(
-            (Resolve-Path 'artifacts/publish/DeadlockMVM.Launcher.exe'))
-          $native = [Diagnostics.FileVersionInfo]::GetVersionInfo(
-            (Resolve-Path 'artifacts/publish/DeadlockMVM.Native.dll'))
-          if ($launcher.FileVersion -ne '1.0.0.0' -or
-              $native.FileVersion -ne '1.0.0.0') {
-            throw "Unexpected V1 file metadata: launcher=$($launcher.FileVersion), native=$($native.FileVersion)"
-          }
+        run: ./package-release.ps1

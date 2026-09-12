@@ -136,20 +136,14 @@ void ProtocolTests() {
     using deadlock_mvm::ReplayTimelineEditorOwnsKeyboard;
     using deadlock_mvm::ReplayTimelineTextInputConsumesKey;
     using deadlock_mvm::ShouldDrawCampathPlacementGuides;
-    Check(deadlock_mvm::kProtocolVersion == 24,
+    Check(deadlock_mvm::kProtocolVersion == 26,
           "native wire protocol version matches the movie-recording contract");
     Check(
         !deadlock_mvm::IsRepeatedMovieCameraSequence(0, 0) &&
         !deadlock_mvm::IsRepeatedMovieCameraSequence(0, 101) &&
         deadlock_mvm::IsRepeatedMovieCameraSequence(101, 101) &&
         !deadlock_mvm::IsRepeatedMovieCameraSequence(101, 102),
-        "movie cadence policy recognizes duplicate Presents for suppression");
-    Check(
-        deadlock_mvm::ShouldSuppressRepeatedMoviePresent(true, true) &&
-            !deadlock_mvm::ShouldSuppressRepeatedMoviePresent(true, false) &&
-            !deadlock_mvm::ShouldSuppressRepeatedMoviePresent(false, true) &&
-            !deadlock_mvm::ShouldSuppressRepeatedMoviePresent(false, false),
-        "movie cadence suppression requires both repeated camera and visual evidence");
+        "movie cadence policy recognizes duplicate Presents for cadence observation");
     Check(
         deadlock_mvm::EditorPlacementModifiersMatch(0, 4) &&
             deadlock_mvm::EditorPlacementModifiersMatch(1, 5) &&
@@ -168,6 +162,15 @@ void ProtocolTests() {
               !deadlock_mvm::ShouldCaptureMovieFrame(722, 722) &&
               !deadlock_mvm::ShouldCaptureMovieFrame(723, 722),
           "Chroma capture stops exactly at the World frame contract");
+    Check(deadlock_mvm::OutputFrameRate(300, 0.25) == 75 &&
+              deadlock_mvm::OutputFrameRate(60, 1.0) == 60 &&
+              deadlock_mvm::OutputFrameRate(600, 0.25) == 150 &&
+              deadlock_mvm::OutputFrameRate(24, 0.25) == 6 &&
+              deadlock_mvm::OutputFrameRate(300, 0.0) == 300 &&
+              deadlock_mvm::OutputFrameRate(300, -1.0) == 300 &&
+              deadlock_mvm::OutputFrameRate(300, std::numeric_limits<double>::quiet_NaN()) == 300 &&
+              deadlock_mvm::OutputFrameRate(0, 0.25) == 1,
+          "saved AVI declares the cinematic playback rate, not the sampling rate");
     Check(
         deadlock_mvm::IsGreenscreenFarPlaneDepth(0.0F, true) &&
             deadlock_mvm::IsGreenscreenFarPlaneDepth(
@@ -1113,7 +1116,7 @@ void ProtocolTests() {
           "sample payload size is fixed");
     Check(ExpectedPayloadSize(MessageType::get_status) == 0, "status request has no payload");
     Check(sizeof(HeartbeatPayload) == 24, "heartbeat carries the replay clock calibration");
-    Check(sizeof(SmvmSnapshotPayload) == 1128 &&
+    Check(sizeof(SmvmSnapshotPayload) == 1368 &&
               offsetof(SmvmSnapshotPayload, recording_profile_ack_generation) == 728 &&
               offsetof(SmvmSnapshotPayload, replay_session_generation) == 736 &&
               offsetof(SmvmSnapshotPayload, movie_recording_flags) == 744 &&
@@ -1129,7 +1132,7 @@ void ProtocolTests() {
               offsetof(SmvmSnapshotPayload, movie_capture_audio) == 1116 &&
               offsetof(SmvmSnapshotPayload, movie_expected_frame_count) == 1120 &&
               sizeof(StatusPayload) == 272,
-          "SMVM v24 snapshot v13 and status layouts are fixed");
+          "SMVM v26 snapshot v15 and status layouts are fixed");
     Check(ExpectedPayloadSize(MessageType::set_roll_override) == sizeof(RollPayload),
           "roll override payload is one narrowly typed value");
     Check(ValidatePayloadSize(MessageType::prepare_camera_observation, 0),
@@ -1147,7 +1150,7 @@ void ProtocolTests() {
           "fixed SMVM snapshot payload is accepted");
 
     SmvmSnapshotPayload snapshot{};
-    snapshot.snapshot_version = 13;
+    snapshot.snapshot_version = 14;
     snapshot.recording_profile_ack_generation = 0x1020304050607080ULL;
     snapshot.replay_session_generation = 17;
     snapshot.current_tick = -1;
@@ -1606,6 +1609,14 @@ void ProtocolTests() {
               AdjustManualCameraSpeed(10000.0, true) == 10000.0 &&
               AdjustManualCameraSpeed(1.0, false) == 1.0,
           "minus and plus camera-speed steps are reciprocal and bounded");
+    Check(deadlock_mvm::CameraSpeedModifiersMatch(0, 0) &&
+              deadlock_mvm::CameraSpeedModifiersMatch(0, 4) &&
+              deadlock_mvm::CameraSpeedModifiersMatch(4, 0) &&
+              deadlock_mvm::CameraSpeedModifiersMatch(1, 5) &&
+              !deadlock_mvm::CameraSpeedModifiersMatch(0, 1) &&
+              !deadlock_mvm::CameraSpeedModifiersMatch(1, 0) &&
+              !deadlock_mvm::CameraSpeedModifiersMatch(2, 8),
+          "minus and plus camera-speed bindings tolerate Shift but not other modifiers");
     Check(ResolveMovieMakerShortcut(true, false, false, false, true, false, true) ==
               MovieMakerShortcutAction::toggle_replay_pause &&
               ResolveMovieMakerShortcut(false, false, true, false, true, true, true) ==
@@ -2047,15 +2058,51 @@ void LibgmaviTests() {
                     static_cast<std::streamsize>(bytes.size()));
         std::uint32_t main_frames = 0;
         std::uint32_t stream_frames = 0;
+        std::uint32_t max_bytes_per_sec = 0;
+        std::uint32_t suggested_buffer = 0;
         if (bytes.size() >= 0x90) {
             std::memcpy(&main_frames, bytes.data() + 0x30, sizeof(main_frames));
             std::memcpy(&stream_frames, bytes.data() + 0x8C, sizeof(stream_frames));
+            std::memcpy(&max_bytes_per_sec, bytes.data() + 0x24,
+                        sizeof(max_bytes_per_sec));
+            std::memcpy(&suggested_buffer, bytes.data() + 0x3C,
+                        sizeof(suggested_buffer));
         }
         Check(main_frames == 2 && stream_frames == 2,
               "libgmavi records both main-header and stream-header frame counts");
+        // 2x2 BGR rows align to 8 bytes, so one frame is 16 bytes: the reported
+        // ceiling must stay at or below 0x0FFFFFFF so consumers that multiply by
+        // 8 cannot overflow (Windows would otherwise report 0 kbps).
+        Check(max_bytes_per_sec == 16 * 120 &&
+                  max_bytes_per_sec <= 0x0FFFFFFFu,
+              "libgmavi keeps maxBytesPerSec inside the consumer-safe range");
+        Check(suggested_buffer == 16,
+              "libgmavi reports the aligned frame buffer size");
     }
     stream.close();
     std::filesystem::remove(path, ignored);
+
+    const auto large_path = std::filesystem::temp_directory_path() /
+        ("deadlockmvm-libgmavi-large-" + std::to_string(GetCurrentProcessId()) + ".avi");
+    std::filesystem::remove(large_path, ignored);
+    auto* large_writer = gmav_open(large_path.string().c_str(), 1920, 1080, 300);
+    Check(large_writer != nullptr, "libgmavi opens a 1080p 300 FPS AVI pass");
+    if (large_writer != nullptr) {
+        std::vector<std::uint8_t> frame(1920u * 1080u * 3u, 0x7Fu);
+        Check(gmav_add(large_writer, frame.data()),
+              "libgmavi accepts a full-resolution frame");
+        Check(gmav_finish(large_writer), "libgmavi finalizes an oversized-rate AVI");
+        std::ifstream large_stream(large_path, std::ios::binary);
+        std::array<std::uint8_t, 0x40> header{};
+        large_stream.read(reinterpret_cast<char*>(header.data()),
+                          static_cast<std::streamsize>(header.size()));
+        std::uint32_t clamped_rate = 0;
+        std::memcpy(&clamped_rate, header.data() + 0x24, sizeof(clamped_rate));
+        Check(clamped_rate == 0x0FFFFFFFu,
+              "libgmavi clamps the maxBytesPerSec overflow for consumers");
+        large_stream.close();
+        std::filesystem::remove(large_path, ignored);
+    }
 }
 
 } // namespace
@@ -2084,6 +2131,23 @@ int main() {
     InstalledClientTargetTests();
     InstalledEngineAudioTargetTests();
     ProtocolTests();
+    LookSettings neutral{};
+    Check(ValidateLookSettings(neutral) && IsNeutralLook(neutral), "neutral look validates and bypasses");
+    neutral.enabled = 1;
+    Check(IsNeutralLook(neutral), "enabled identity avoids an effect pass");
+    neutral.exposure = 1;
+    Check(!IsNeutralLook(neutral), "exposure requires processing");
+    neutral.exposure = std::numeric_limits<float>::quiet_NaN();
+    Check(!ValidateLookSettings(neutral), "NaN look rejected");
+    neutral = LookSettings{}; neutral.lut_size = 34;
+    Check(!ValidateLookSettings(neutral), "oversized LUT rejected");
+    neutral = LookSettings{}; neutral.bloom_quality = 3;
+    Check(!ValidateLookSettings(neutral), "unknown quality rejected");
+    neutral = LookSettings{}; neutral.gamma_r = 0;
+    Check(!ValidateLookSettings(neutral), "zero gamma rejected");
+    Check(offsetof(SmvmSnapshotPayload, look) == 1128 && sizeof(LookSettings) == 140, "look wire offset and size");
+    Check(ValidatePayloadSize(MessageType::set_look_lut, 16 + 33 * 33 * 33 * 12), "bounded 33 cube accepted");
+
     LibgmaviTests();
     if (failures == 0)
         std::cout << "DeadlockMVM.Native.Tests PASS\n";
