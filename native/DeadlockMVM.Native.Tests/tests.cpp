@@ -37,6 +37,7 @@
 #include <imgui.h>
 #include <libgmavi.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -180,6 +181,50 @@ void ProtocolTests() {
             deadlock_mvm::IsGreenscreenFarPlaneDepth(1.0F, false) &&
             !deadlock_mvm::IsGreenscreenFarPlaneDepth(0.999F, false),
         "Green Screen far-plane tolerance preserves non-background scene depth");
+    {
+        // A failed Chroma plate must name the depth condition that rejected it
+        // instead of only reporting that no key background was produced.
+        constexpr std::size_t kGreenscreenWidth = 64;
+        constexpr std::size_t kGreenscreenHeight = 32;
+        const auto absent = deadlock_mvm::DiagnoseGreenscreenDepth(nullptr, 0, 0, true);
+        Check(absent.reason == deadlock_mvm::GreenscreenDepthReason::depth_missing &&
+                  deadlock_mvm::DescribeGreenscreenDepthReason(absent.reason) == "depth_missing",
+              "no captured depth names the missing depth buffer");
+        std::vector<float> depth(kGreenscreenWidth * kGreenscreenHeight, 0.375F);
+        const auto near_only = deadlock_mvm::DiagnoseGreenscreenDepth(
+            depth.data(), kGreenscreenWidth, kGreenscreenHeight, true);
+        Check(near_only.reason == deadlock_mvm::GreenscreenDepthReason::no_far_plane_samples &&
+                  near_only.samples == kGreenscreenWidth * kGreenscreenHeight &&
+                  near_only.minimum == 0.375F && near_only.maximum == 0.375F &&
+                  near_only.far_depth_is_zero,
+              "depth with nothing at the chosen far plane names the far-plane miss and its range");
+        std::fill(depth.begin(), depth.end(), 1.0F);
+        const auto inverted = deadlock_mvm::DiagnoseGreenscreenDepth(
+            depth.data(), kGreenscreenWidth, kGreenscreenHeight, false);
+        Check(inverted.reason == deadlock_mvm::GreenscreenDepthReason::whole_frame_is_far &&
+                  inverted.minimum == 1.0F && inverted.maximum == 1.0F,
+              "an inverted far-plane polarity is reported as keying the whole frame");
+        std::fill(depth.begin(), depth.begin() + kGreenscreenWidth, 0.0F);
+        const auto mixed = deadlock_mvm::DiagnoseGreenscreenDepth(
+            depth.data(), kGreenscreenWidth, kGreenscreenHeight, true);
+        Check(mixed.reason == deadlock_mvm::GreenscreenDepthReason::far_plane_present &&
+                  mixed.minimum == 0.0F && mixed.maximum == 1.0F,
+              "a real far-plane region reports the observed depth range");
+        std::fill(depth.begin(), depth.end(), std::numeric_limits<float>::quiet_NaN());
+        const auto non_finite = deadlock_mvm::DiagnoseGreenscreenDepth(
+            depth.data(), kGreenscreenWidth, kGreenscreenHeight, true);
+        Check(non_finite.reason == deadlock_mvm::GreenscreenDepthReason::depth_missing &&
+                  non_finite.samples == 0,
+              "non-finite depth samples are not counted as usable depth");
+        Check(deadlock_mvm::DescribeGreenscreenDepthReason(
+                  deadlock_mvm::GreenscreenDepthReason::not_observed) == "not_observed",
+              "a Chroma pass that never failed reports no rejection reason");
+    }
+    Check(deadlock_mvm::MovieCaptureQueueWaitExceededBudget(
+              deadlock_mvm::kMovieCaptureQueueWaitBudgetMilliseconds) &&
+              !deadlock_mvm::MovieCaptureQueueWaitExceededBudget(1400) &&
+              deadlock_mvm::kMovieCaptureQueueWaitBudgetMilliseconds > 1400,
+          "capture wait budget bounds a stalled writer above the slowest observed frame write");
     constexpr auto kTimingOffset = 14695981039346656037ULL;
     const auto timing_a = deadlock_mvm::AppendReplayTimingDigest(
         deadlock_mvm::AppendReplayTimingDigest(kTimingOffset, 1645), 1646);
@@ -985,6 +1030,11 @@ void ProtocolTests() {
               !deadlock_mvm::ResolveMenuPointerButtonDown(
                   false, true, true, true),
           "a physical held button independently drives only an open modal menu");
+    Check(deadlock_mvm::OwnsMenuPointerMessages(true, false) &&
+              deadlock_mvm::OwnsMenuPointerMessages(false, true) &&
+              deadlock_mvm::OwnsMenuPointerMessages(true, true) &&
+              !deadlock_mvm::OwnsMenuPointerMessages(false, false),
+          "an open menu and the camera takeover both own double-click and tilt-wheel messages");
 
     using namespace deadlock_mvm;
 

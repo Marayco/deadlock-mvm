@@ -231,6 +231,62 @@ All notable product changes are documented here. Versions follow semantic versio
   (`75 FPS clip at 0.25x speed`), and `deadlockmvm_capture.txt` reports the
   sampling rate on its own line. Verified by a unit test over the rate math and
   a Windows property readback of a take copy with the new header.
+- Every AVI-mode take now also publishes a small playable H.264 MP4
+  (`world.mp4`) beside the uncompressed `world.avi`. The raw 1080p75 AVI needs
+  about 466 MB/s and the capture drive (WD Blue 2 TB HDD) sustains roughly
+  150-180 MB/s, so media players skipped or stalled and the take looked
+  instantly over even though all frames were present. The preview uses the
+  Windows Media Foundation encoder on the existing writer thread with the same
+  frames and time base; a missing encoder or a failed encode never fails a
+  take, and `deadlockmvm_capture.txt` reports `Playable MP4` plus its frame
+  count. Verified by a WARP capture test that finalizes an AVI-mode take and
+  validates the published MP4 and manifest, plus 640x360 and 1080p75 encoder
+  evidence checked with ffprobe (`h264/yuv420p/75 fps`).
+- Bounded the capture-queue wait so a stalled writer can no longer pin the
+  render thread. The render thread previously blocked indefinitely for queue
+  space, which is why the measured backpressure (`~59 s` total, `1.26 s` longest
+  single wait on the owner's SATA take) appeared as game hitching for as long as
+  the disk took. The wait now has a `kMovieCaptureQueueWaitBudgetMilliseconds`
+  budget that is far above the slowest observed frame write; past it the take is
+  finalized as failed with `Queue backpressure wait-budget failures` in the
+  manifest instead of hanging the game.
+- A failed Green Screen plate now names its own cause. `Green Screen validation`
+  already reported `FAILED - no key background was produced`; the manifest adds
+  `Green Screen failure reason` (one of `no_far_plane_samples`,
+  `whole_frame_is_far`, `depth_missing`, `far_plane_present`), the observed
+  device-depth `min/max` of the first failing frame, and the far-plane polarity
+  that was tested. `no_far_plane_samples` is the owner's reported black Chroma
+  plate: depth was captured, but no sample reached the far plane the border
+  detection chose. Verified by depth-classifier unit tests plus a WARP Green
+  Screen take that asserts the three new manifest lines.
+- Tagged the playable MP4 preview as BT.709 limited-range SDR with a constrained
+  baseline H.264 profile. The encoder previously set none of the colour
+  attributes, so players had to guess the transfer function and matrix; the
+  attributes are advisory for this convenience artifact and can never cost a
+  take its preview. Verified with ffprobe on both the direct encoder evidence
+  and the production writer path (`profile=Constrained Baseline`,
+  `color_space/primaries/transfer=bt709`, `color_range=tv`). A finished preview
+  that cannot be published now removes its own `.partial.mp4` instead of
+  leaving a stray file beside the take.
+- A failed playable-MP4 open no longer disables the preview for the rest of the
+  take. The encoder published itself before any Media Foundation call could
+  fail, so a single failed open (for example on a machine with no H.264 MFT)
+  silently failed every later open and left the file Media Foundation had
+  already created on disk. Every failure path now releases the sink writer, the
+  MF apartment and that file, and restores the encoder to an unopened state.
+- The depth-SRV cache now keys on the resolved view format as well as the depth
+  resource. The format was already computed and stored beside the cache, but a
+  resource re-bound through a depth view of another format could still receive
+  the stale view and sample depth with the wrong interpretation.
+- The AVI writer refuses a capture path the active ANSI code page cannot
+  represent instead of silently writing a mis-named file. libgmavi only accepts
+  a narrow path while every other artifact in the take uses the wide path, so a
+  lossy conversion opened a different file than the one finalization renamed:
+  the take failed at rename and left a stray AVI behind. The pass now fails at
+  frame 0 with the real reason.
+- WAV inspection now bounds the declared `data` chunk size by the bytes actually
+  present. A truncated header that still promises samples is reported as having
+  no audio instead of setting `WAV present`.
 
 ### Replay timing and input
 
@@ -262,6 +318,15 @@ All notable product changes are documented here. Versions follow semantic versio
 - Added a movie-only one-tick preroll seek before both World and Chroma runs.
   Each pass now resumes into Campath 1 from the same exact paused boundary;
   normal non-recording playback keeps its existing near-start tolerance.
+- Made an open menu own the pointer messages ImGui never consumes.
+  `WM_MOUSEWHEEL` and the button transitions were already gated on `menu_open`,
+  but double-click and tilt-wheel (`WM_MOUSEHWHEEL`) were only suppressed under
+  the camera input takeover, which is explicitly false while the menu is open.
+  They therefore fell through to Deadlock: a double-click inside the menu
+  reached the game as a fire action and a tilt gesture reached its weapon/zoom
+  bindings. Both are now consumed whenever the menu or the camera takeover owns
+  the pointer, via a new `OwnsMenuPointerMessages` policy with a native suite
+  case.
 
 ### Launcher and tooling
 
@@ -283,6 +348,17 @@ All notable product changes are documented here. Versions follow semantic versio
   connection (`ReplayController.ConsoleLine` /
   `SendConsoleCommand`) instead of opening a second socket, so replay telemetry
   keeps working and the game's own developer console is left available.
+- Made in-game **Exit Deadlock** require confirmation. It was a full-width
+  button on the informational About tab that force-closed the game on a single
+  click, with the only warning in a hover tooltip. It now renders as a danger
+  button and routes through the existing destructive-action modal, which also
+  states that an armed or in-progress recording is lost. The modal's popup id is
+  a constant rather than its title, so two different confirmations cannot leave
+  a stale modal open.
+- Added [KNOWN-ISSUES.md](KNOWN-ISSUES.md): a register of the defects found by
+  code review, the evidence for each, and the ones left open, including the
+  unbounded writer join at take finalization and the comparison against
+  `cravvnn/deadlock-dolly` on shared features.
 
 ## [1.0.0] - 2026-08-26
 

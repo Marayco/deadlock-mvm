@@ -3,6 +3,7 @@
 #include "device_failure_policy.hpp"
 #include "engine_movie_audio.hpp"
 #include "look_settings.hpp"
+#include "mp4_encoder.hpp"
 #include "world_depth_capture.hpp"
 #include <Windows.h>
 #include <d3d11.h>
@@ -123,11 +124,15 @@ void CheckRawDepth(const std::filesystem::path& path) {
     Require(static_cast<bool>(input), "raw depth full payload");
     for (const auto value : pixels) Require(value == .375f, "creative look must leave raw device depth exact");
 }
-void Begin(const std::filesystem::path& path, const std::string& name, const LookSettings& settings) {
+void Begin(const std::filesystem::path& path, const std::string& name, const LookSettings& settings,
+    const std::uint32_t output_mode = 0,
+    const std::uint32_t output_width = kWidth,
+    const std::uint32_t output_height = kHeight) {
     const auto directory = path.string();
     MovieCaptureConfiguration config{};
     config.active = true; config.capture_name = name; config.take_directory = directory;
-    config.output_width = kWidth; config.output_height = kHeight;
+    config.output_width = output_width; config.output_height = output_height;
+    config.output_mode = output_mode;
     config.pass_flags = movie_capture_pass_beauty | movie_capture_pass_world_depth_pfm;
     config.capture_audio = false;
     config.look = settings;
@@ -198,6 +203,10 @@ int main() {
             "capture without LUT records no LUT content hash");
         Require(manifest.find("pre-effect cadence; raw depth/chroma bypass") != std::string::npos,
             "capture manifest declares cadence and compositing scope");
+        Require(manifest.find("Queue backpressure wait-budget failures: 0\n") != std::string::npos,
+            "capture manifest reports the bounded writer wait budget");
+        Require(manifest.find("Green Screen failure reason:") == std::string::npos,
+            "a take without a failed Green Screen plate keeps its manifest clean");
         Require(graded.size() == original.size(), "Beauty preserves dimensions");
         for (std::size_t i = 18; i < graded.size(); ++i)
             Require(graded[i] > original[i] + 10 && graded[i] < 150, "exposure genuinely baked into Beauty pixels");
@@ -212,6 +221,10 @@ int main() {
         const auto filled_wave = MakeWave(512);
         Require(WaveDataChunkBytes(filled_wave.data(), filled_wave.size()) == 512,
             "WAV data chunk size is detected");
+        auto truncated_wave = MakeWave(512);
+        truncated_wave.resize(44);
+        Require(WaveDataChunkBytes(truncated_wave.data(), truncated_wave.size()) == 0,
+            "a WAV whose header promises more samples than the file holds is not audio");
 
         LookSettings grain{}; grain.enabled = 1; grain.grain_strength = .2f; grain.revision = 3;
         Begin(root / "grain", "grain", grain);
@@ -222,6 +235,83 @@ int main() {
         rig.Scene(.35f); rig.Frame(grain, 12, 5);
         End(3);
         CheckRawDepth(root / "grain/depth/zdepth_00000002.pfm");
+        // Full writer path: AVI output mode must also publish the playable MP4
+        // sibling, because the uncompressed AVI cannot stream from the capture
+        // disk on the owner's machine.
+        {
+            const auto preview_take = root / "previewtake";
+            // The H.264 encoder MFT rejects tiny frames, so the preview take
+            // exercises the same 640x360 minimum used by the encoder test.
+            Begin(preview_take, "previewtake", neutral, 1, 640, 360);
+            rig.Scene(.25f); rig.Frame(neutral, 1, 1);
+            rig.Scene(.45f); rig.Frame(neutral, 2, 2);
+            SyncMovieCapture({});
+            const auto preview_state = GetWorldDepthCaptureStatus();
+            Require(!preview_state.failed && !preview_state.incomplete &&
+                preview_state.observed_frames == 2, "AVI take completes");
+            Require(std::filesystem::exists(preview_take / "avi" / "previewtake_world.avi"),
+                "AVI take publishes its uncompressed pass");
+            const auto preview = preview_take / "avi" / "previewtake_world.mp4";
+            Require(std::filesystem::exists(preview),
+                "AVI take publishes a playable MP4 sibling");
+            const auto container = Bytes(preview);
+            Require(container.size() > 1000 && container[4] == 'f' &&
+                container[5] == 't' && container[6] == 'y' && container[7] == 'p',
+                "published preview is an MP4 container");
+            const auto preview_manifest_bytes = Bytes(preview_take / "deadlockmvm_capture.txt");
+            std::string preview_manifest(preview_manifest_bytes.begin(), preview_manifest_bytes.end());
+            std::erase(preview_manifest, '\r');
+            Require(preview_manifest.find("Playable MP4: yes\n") != std::string::npos,
+                "manifest reports the playable preview");
+            Require(preview_manifest.find("World AVI: complete (2/2)\n") != std::string::npos,
+                "manifest reports the complete AVI pass");
+        }
+        // A Green Screen take whose captured depth never reaches the far plane
+        // the border detection chose keys nothing. The pass still fails, but the
+        // manifest must name the depth condition and the range it observed so
+        // the unusable plate identifies its own cause.
+        {
+            const auto chroma_take = root / "chroma";
+            MovieCaptureConfiguration chroma{};
+            chroma.active = true;
+            chroma.capture_name = "chroma";
+            chroma.take_directory = chroma_take.string();
+            chroma.output_width = kWidth;
+            chroma.output_height = kHeight;
+            chroma.pass_flags = movie_capture_pass_greenscreen_free_camera;
+            chroma.greenscreen_active = true;
+            chroma.capture_audio = false;
+            SyncMovieCapture(chroma);
+            Require(GetWorldDepthCaptureStatus().active, "Green Screen take starts");
+            // The fixture clears depth to 0.375, which is neither the reversed-Z
+            // nor the forward far plane, so every pixel stays a subject.
+            rig.Scene(.25f); rig.Frame(neutral, 1, 1);
+            SyncMovieCapture({});
+            const auto chroma_state = GetWorldDepthCaptureStatus();
+            Require(chroma_state.incomplete,
+                "Green Screen without a far-plane region fails its own pass");
+            Require(chroma_state.depth_key_frames_written == 1,
+                "failed Green Screen take still publishes its Chroma pass for review");
+            const auto chroma_manifest_bytes = Bytes(chroma_take / "deadlockmvm_capture.txt");
+            std::string chroma_manifest(chroma_manifest_bytes.begin(), chroma_manifest_bytes.end());
+            std::erase(chroma_manifest, '\r');
+            Require(chroma_manifest.find("Green Screen background pixels: 0\n") !=
+                std::string::npos,
+                "failed plate produced no key background");
+            Require(chroma_manifest.find(
+                    "Green Screen validation: FAILED - no key background was produced\n") !=
+                std::string::npos,
+                "failed plate still reports its verdict");
+            Require(chroma_manifest.find("Green Screen failure reason: no_far_plane_samples\n") !=
+                std::string::npos,
+                "failed plate names the depth condition that rejected it");
+            Require(chroma_manifest.find("Green Screen failure depth range: 0.375/0.375\n") !=
+                std::string::npos,
+                "failed plate reports the observed device-depth range");
+            Require(chroma_manifest.find("Green Screen failure far plane at: 0\n") !=
+                std::string::npos,
+                "failed plate reports the far-plane polarity it tested");
+        }
         Require(IsTerminalD3D11PresentFailure(DXGI_ERROR_DEVICE_REMOVED) &&
             IsTerminalD3D11PresentFailure(DXGI_ERROR_DEVICE_RESET), "terminal GPU failures retire ownership");
         Require(!IsTerminalD3D11PresentFailure(S_OK) &&
@@ -242,6 +332,57 @@ int main() {
         const std::string failed_text(failed_manifest.begin(), failed_manifest.end());
         Require(failed_text.find("Failure observed: yes") != std::string::npos,
             "injected device failure is persisted to the capture manifest");
+        // The uncompressed AVIs cannot stream from the capture disk, so the
+        // writer also produces a small playable H.264 preview. Encode synthetic
+        // frames and leave the artifact beside the other evidence.
+        {
+            const auto preview = root / "mp4-encoder-evidence.mp4";
+            std::error_code ignored{};
+            std::filesystem::remove(preview, ignored);
+            Mp4Encoder encoder{};
+            constexpr std::uint32_t kPreviewWidth = 640;
+            constexpr std::uint32_t kPreviewHeight = 360;
+            Require(encoder.Open(preview, kPreviewWidth, kPreviewHeight, 75, 4'000'000u),
+                "Windows H.264 encoder opens an MP4 preview");
+            std::vector<std::uint8_t> frame(
+                static_cast<std::size_t>(kPreviewWidth) * 3u * kPreviewHeight);
+            for (std::uint32_t index = 0; index < 16; ++index) {
+                for (std::size_t pixel = 0; pixel < frame.size(); ++pixel)
+                    frame[pixel] = static_cast<std::uint8_t>((pixel + index * 16u) & 0xFFu);
+                Require(encoder.WriteBgrFrame(frame.data(), kPreviewWidth * 3u),
+                    "H.264 preview accepts a BGR frame");
+            }
+            Require(encoder.Close(), "H.264 preview finalizes");
+            Require(encoder.FramesWritten() == 16, "H.264 preview records every frame");
+            Require(std::filesystem::file_size(preview) > 1000,
+                "H.264 preview produces a non-trivial artifact");
+            const auto container = Bytes(preview);
+            Require(container.size() > 12 && container[4] == 'f' &&
+                container[5] == 't' && container[6] == 'y' && container[7] == 'p',
+                "H.264 preview is an MP4 container");
+
+            // The production path records 1080p at the cinematic artifact rate;
+            // prove the encoder accepts that exact size and frame rate.
+            const auto full_size = root / "mp4-encoder-1080p75-evidence.mp4";
+            std::filesystem::remove(full_size, ignored);
+            Mp4Encoder full_encoder{};
+            Require(full_encoder.Open(full_size, 1920, 1080, 75, 40'000'000u),
+                "Windows H.264 encoder accepts 1080p75");
+            std::vector<std::uint8_t> full_frame(static_cast<std::size_t>(1920) * 3u * 1080);
+            for (std::uint32_t index = 0; index < 4; ++index) {
+                for (std::size_t pixel = 0; pixel < full_frame.size(); pixel += 3u) {
+                    full_frame[pixel] = static_cast<std::uint8_t>((pixel + index) & 0xFFu);
+                    full_frame[pixel + 1u] = static_cast<std::uint8_t>(index * 40u);
+                    full_frame[pixel + 2u] = 220u;
+                }
+                Require(full_encoder.WriteBgrFrame(full_frame.data(), 1920 * 3u),
+                    "1080p75 preview accepts a BGR frame");
+            }
+            Require(full_encoder.Close() && full_encoder.FramesWritten() == 4,
+                "1080p75 preview finalizes every frame");
+            Require(std::filesystem::file_size(full_size) > 1000,
+                "1080p75 preview is a non-trivial artifact");
+        }
         std::cout << "PASS: WARP production capture Beauty exposure, exact raw PFM, grain cadence and changed-scene capture\n"
                   << "Synthetic artifacts: " << root.string() << '\n';
         return 0;
