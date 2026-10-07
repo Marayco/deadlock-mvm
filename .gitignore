@@ -50,3 +50,20 @@ tools/research/ida/
 # Local development probes and research
 /tools/
 /tests/DeadlockMVM.Core.Tests/
+
+## Local agent state and capture evidence
+/.agents/
+/.commandcode/
+/menu-ui-evidence/
+/crop.png
+/*_t*-*_*fps_*/
+
+## Local archive records and verification tools
+/.history/
+/.github/ISSUE_TEMPLATE/
+/KeyboardVerify/
+/LiveVerify/
+/ReshadeVerify/
+/native/DeadlockMVM.Native.Tests/
+/KNOWN-ISSUES.md
+/BUILDING.md
